@@ -25,7 +25,7 @@ from equity_lake.core.instruments import (  # pyright: ignore[reportMissingImpor
     normalize_identity_frame,
     prepare_source_identity_frame,
 )
-from equity_lake.core.paths import PRICE_MARKETS, price_dataset_market
+from equity_lake.core.paths import PRICE_MARKETS, TEXT_DOCUMENTS_TABLE, TEXT_FEATURES_TABLE, price_dataset_market
 from equity_lake.core.polars_utils import FrameLike, ensure_polars
 from equity_lake.core.price_provenance import PriceProvenanceError, prepare_price_provenance_frame
 from equity_lake.core.schemas import (
@@ -37,6 +37,10 @@ from equity_lake.core.schemas import (
     MACRO_COLUMNS,
     NEWS_COLUMNS,
     SOCIAL_COLUMNS,
+    TEXT_DOCUMENT_COLUMNS,
+    TEXT_DOCUMENT_KEY_COLUMNS,
+    TEXT_FEATURE_COLUMNS,
+    TEXT_FEATURE_KEY_COLUMNS,
 )
 
 logger = structlog.get_logger()
@@ -57,7 +61,16 @@ def _dedupe_key_columns(market: str) -> list[str]:
         "us_earnings_transcripts",
         "sec_filings_fulltext",
     ):
-        return ["source_type", "source_url"]
+        # One filing yields one row per section, all sharing the same document URL, so
+        # the source-level document id and section are part of the natural key. Without
+        # them a two-section 10-K is a duplicate-key refusal, not two rows.
+        return ["source_type", "source_url", "document_id", "section"]
+    if market == TEXT_DOCUMENTS_TABLE:
+        return list(TEXT_DOCUMENT_KEY_COLUMNS)
+    if market == TEXT_FEATURES_TABLE:
+        # Versioned and digest-keyed: recomputation is a no-op, a new feature_version
+        # is additive, and a changed body is a new row rather than an overwrite.
+        return list(TEXT_FEATURE_KEY_COLUMNS)
     if market == "02_silver/processed_articles":
         return ["article_id", "ticker"]
     if market in ("02_silver/analyst_ratings", "us_analyst_ratings"):
@@ -142,6 +155,10 @@ def _quality_data_type(market: str) -> str | None:
         return "corporate_action_coverage"
     if _is_corporate_actions(market):
         return "corporate_action"
+    if market == TEXT_DOCUMENTS_TABLE:
+        return "text_documents"
+    if market == TEXT_FEATURES_TABLE:
+        return "text_features"
     if market in _UNTYPED_QUALITY_MARKETS:
         return None
     return "price"
@@ -266,6 +283,10 @@ def validate_schema(df: FrameLike, market: str) -> bool:
         required_cols = ["ticker", "date", "filing_type"]
     elif _is_corporate_action_coverage(market):
         required_cols = CORPORATE_ACTION_COVERAGE_COLUMNS
+    elif market == TEXT_DOCUMENTS_TABLE:
+        required_cols = TEXT_DOCUMENT_COLUMNS
+    elif market == TEXT_FEATURES_TABLE:
+        required_cols = TEXT_FEATURE_COLUMNS
     elif _is_corporate_actions(market):
         required_cols = CORPORATE_ACTION_REQUIRED_COLUMNS
     elif market in ("01_bronze/raw_articles", "02_silver/processed_articles"):
@@ -361,8 +382,13 @@ def validate_schema(df: FrameLike, market: str) -> bool:
         feature_bases = df_pl["action_coverage_basis"].drop_nulls().unique().to_list()
         if feature_bases == ["vendor_events_no_clock"]:
             weak_feature_clocks = {"action_source_age_days", "action_source_available_at", "action_source_valid_until"}
+    nullable_text_columns: set[str] = set()
+    if market == TEXT_DOCUMENTS_TABLE:
+        # No revision has a predecessor yet, and ``fetched_at`` records ingest time —
+        # neither is evidence, so an all-null column is the honest state (A1).
+        nullable_text_columns = {"revision_of", "fetched_at"}
     for col in required_cols:
-        if col in weak_coverage_clocks or col in weak_feature_clocks:
+        if col in weak_coverage_clocks or col in weak_feature_clocks or col in nullable_text_columns:
             continue
         if col in df_pl.columns and col in null_counts and null_counts[col] == df_pl.height:
             logger.error("%s: Required column '%s' is all null", market, col)

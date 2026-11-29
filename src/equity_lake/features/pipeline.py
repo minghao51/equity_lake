@@ -169,6 +169,7 @@ class FeaturePipeline:
         enable_analyst_ratings: bool = False,
         enable_sec_features: bool = False,
         enable_macro: bool = True,
+        enable_text_features: bool | None = None,
     ) -> pl.DataFrame:
         """Apply external data enrichments to a batch feature frame.
 
@@ -177,8 +178,19 @@ class FeaturePipeline:
 
         The ``date`` key is normalized to ``pl.Date`` (D01) at this boundary,
         matching the technical output and every external-table query boundary.
+
+        ``enable_text_features`` is tri-state: ``None`` (the default) resolves from
+        ``Settings.features.enable_text_features``, so the operator switch in
+        ``config/settings.yaml`` / ``EQUITY_FEATURES__ENABLE_TEXT_FEATURES`` actually
+        reaches the DAG, while a caller can still force it either way. It defaults off.
         """
         from equity_lake.features.dag.enrichments_04 import _eod_keys_to_date
+
+        text_features_enabled = enable_text_features
+        if text_features_enabled is None:
+            from equity_lake.core.settings import get_settings
+
+            text_features_enabled = get_settings().features.enable_text_features
 
         result = self._driver.execute(
             ["enriched_features"],
@@ -191,6 +203,7 @@ class FeaturePipeline:
                 "enable_analyst_ratings": enable_analyst_ratings,
                 "enable_sec_features": enable_sec_features,
                 "enable_macro": enable_macro,
+                "enable_text_features": text_features_enabled,
             },
         )
         return result if isinstance(result, pl.DataFrame) else pl.DataFrame(result)

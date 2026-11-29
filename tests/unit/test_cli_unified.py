@@ -282,6 +282,14 @@ class TestMlSubcommands:
         assert result.exit_code == 0
         assert "enrichment-ablation" in result.stdout or "ablation" in result.stdout.lower()
 
+    def test_ml_ablate_help_documents_with_text(self) -> None:
+        """Stage A4's ``--with-text`` option is advertised in the command's help."""
+        result = runner.invoke(app, ["ml", "ablate", "--help"])
+        assert result.exit_code == 0
+        help_stdout = strip_ansi(result.stdout)
+        assert "--with-text" in help_stdout
+        assert "text-free baseline" in help_stdout
+
     def test_ml_train_help(self) -> None:
         result = runner.invoke(app, ["ml", "train", "--help"])
         assert result.exit_code == 0
@@ -1007,10 +1015,40 @@ class TestSecProcessOption:
         fetcher.assert_not_called()
 
 
+class TestSecIngestSurface:
+    """A1: the SEC command declares identity and admits silver rows (plan 20261128-01)."""
+
+    def test_sec_help_scan(self) -> None:
+        """Every flag the admission path needs is on the help surface, with its reason."""
+        result = runner.invoke(app, ["sec", "--help"], env={"COLUMNS": "200"})
+        assert result.exit_code == 0, result.stdout
+        help_stdout = strip_ansi(result.stdout)
+        for flag in ("--date", "--tickers", "--lookback", "--market", "--mic", "--lake-dir", "--process", "--dry-run"):
+            assert flag in help_stdout, flag
+        assert "actual-cost" in help_stdout
+        assert "never inferred from an exchange name" in help_stdout
+
+    def test_sec_requires_an_asserted_mic_before_fetching(self) -> None:
+        """The venue is the operator's assertion; there is no default and no guess."""
+        with patch("equity_lake.sources.sec_fulltext.SECFilingFetcher") as fetcher:
+            result = runner.invoke(app, ["sec", "--date", "2024-01-01"])
+        assert result.exit_code == 1
+        assert "--mic is required" in strip_ansi(result.stdout)
+        fetcher.assert_not_called()
+
+    def test_transcripts_require_an_asserted_mic_before_fetching(self) -> None:
+        """The Finnhub transcript path stamps the same declared identity."""
+        with patch("equity_lake.sources.transcripts.EarningsTranscriptFetcher") as fetcher:
+            result = runner.invoke(app, ["transcripts", "--date", "2024-01-01"])
+        assert result.exit_code == 1
+        assert "--mic is required" in strip_ansi(result.stdout)
+        fetcher.assert_not_called()
+
+
 class TestSecWriteFailureContract:
     def test_sec_write_failure_exits_nonzero(self) -> None:
         class FakeSecFetcher:
-            def __init__(self, tickers: list[str] | None = None, lookback_days: int = 120) -> None: ...
+            def __init__(self, **_kwargs: object) -> None: ...
 
             def fetch(self, trading_date):  # type: ignore[no-untyped-def]
                 return pl.DataFrame({"ticker": ["AAPL"], "body": ["10-K excerpt"]})
@@ -1019,7 +1057,7 @@ class TestSecWriteFailureContract:
             patch("equity_lake.sources.sec_fulltext.SECFilingFetcher", FakeSecFetcher),
             patch("equity_lake.ingestion.writers.upsert_dataset", return_value=False),
         ):
-            result = runner.invoke(app, ["sec", "--date", "2024-01-01"])
+            result = runner.invoke(app, ["sec", "--date", "2024-01-01", "--mic", "XNAS"])
         assert result.exit_code == 1
         assert "Failed to write SEC bronze data" in result.stdout
 

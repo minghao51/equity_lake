@@ -14,7 +14,15 @@ from equity_lake.core.availability import (  # pyright: ignore[reportMissingImpo
 )
 from equity_lake.core.instruments import InstrumentIdentityError, normalize_identity_frame
 from equity_lake.core.polars_utils import ensure_polars
-from equity_lake.core.schemas import BRONZE_EVIDENCE_KINDS, CORPORATE_ACTION_TYPES
+from equity_lake.core.schemas import (
+    BRONZE_EVIDENCE_KINDS,
+    CORPORATE_ACTION_TYPES,
+    TEXT_DOCUMENT_COLUMNS,
+    TEXT_DOCUMENT_EVIDENCE_KINDS,
+    TEXT_DOCUMENT_KEY_COLUMNS,
+    TEXT_FEATURE_KEY_COLUMNS,
+    TEXT_FEATURE_VALUE_COLUMNS,
+)
 
 pb: Any
 try:
@@ -158,6 +166,80 @@ class ArticleDataSchema(PointblankSchema):
         return v
 
 
+class TextDocumentsSchema(PointblankSchema):
+    """Schema for the silver text-document admission record (plan 20261128-01, A1).
+
+    The pointblank gate refuses a batch that carries no complete instrument identity,
+    no document id, no clock, an empty body length, or clock evidence outside the
+    strict source-issued vocabulary. A naive clock is refused in code by
+    :class:`~equity_lake.ingestion.text_documents.TextDocument` before this runs; here
+    the batch-level contract (no duplicate natural keys, positive character counts, a
+    sha256-shaped digest) is enforced so a hand-built batch cannot reach the table.
+    """
+
+    def _build_validation(self, df: pl.DataFrame) -> Any:
+        v = pb.Validate(data=df, label="Text documents schema")
+        for column in TEXT_DOCUMENT_COLUMNS:
+            if column in ("revision_of", "fetched_at"):
+                continue  # nullable by contract: no revision yet, and no fetch clock on a fixture
+            v = v.col_vals_not_null(columns=column)
+        return (
+            v.col_vals_in_set(columns="evidence_kind", set=list(TEXT_DOCUMENT_EVIDENCE_KINDS))
+            .col_vals_gt(columns="char_count", value=0)
+            .col_vals_expr(
+                expr=pl.col("content_digest").str.len_chars() == 64,
+                brief="content_digest must be a 64-character sha256 hex digest",
+            )
+            .rows_distinct(columns_subset=TEXT_DOCUMENT_KEY_COLUMNS)
+        )
+
+
+class TextFeaturesSchema(PointblankSchema):
+    """Schema for the deterministic text-feature table (plan 20261128-01, A2).
+
+    The gate refuses a batch that carries no complete document key, no
+    ``feature_version``, a malformed digest, a duplicate natural key, or a value
+    outside the range its name promises (shares and densities in ``[0, 1]``, counts and
+    lags non-negative). Features exist only for admitted documents, so a *present* row's
+    body-derived values are all non-null; ``text_filing_lag_days`` is the one nullable
+    column, because it is computed only when both clocks exist.
+    """
+
+    def _build_validation(self, df: pl.DataFrame) -> Any:
+        v = pb.Validate(data=df, label="Text features schema")
+        for column in TEXT_FEATURE_KEY_COLUMNS:
+            v = v.col_vals_not_null(columns=column)
+        for column in TEXT_FEATURE_VALUE_COLUMNS:
+            if column == "text_filing_lag_days":
+                continue  # null until both the filing date and the source clock exist
+            v = v.col_vals_not_null(columns=column)
+        return (
+            v.col_vals_expr(
+                expr=pl.col("content_digest").str.len_chars() == 64,
+                brief="content_digest must be a 64-character sha256 hex digest",
+            )
+            .col_vals_expr(
+                expr=pl.col("feature_version").str.starts_with("text-v"),
+                brief="feature_version must be a text-v<n> stamp so a lexicon edit cannot rewrite history",
+            )
+            .col_vals_ge(columns="text_sentence_count", value=1)
+            .col_vals_ge(columns="text_uncertainty_count", value=0)
+            .col_vals_ge(columns="text_negation_count", value=0)
+            .col_vals_ge(columns="text_risk_term_count", value=0)
+            .col_vals_ge(columns="text_litigation_term_count", value=0)
+            .col_vals_ge(columns="text_char_count_log", value=0)
+            .col_vals_ge(columns="text_mean_sentence_len", value=0)
+            .col_vals_between(columns="text_numeric_density", left=0, right=1)
+            .col_vals_between(columns="text_repeated_ngram_ratio", left=0, right=1)
+            .col_vals_between(columns="text_section_share", left=0, right=1)
+            .col_vals_expr(
+                expr=pl.col("text_filing_lag_days").is_null() | (pl.col("text_filing_lag_days") >= 0),
+                brief="text_filing_lag_days must be null or non-negative",
+            )
+            .rows_distinct(columns_subset=TEXT_FEATURE_KEY_COLUMNS)
+        )
+
+
 class SocialSentimentSchema(PointblankSchema):
     """Schema for social-sentiment rows (Finnhub social metrics).
 
@@ -290,4 +372,6 @@ SCHEMA_REGISTRY: dict[str, type[PointblankSchema]] = {
     "article": ArticleDataSchema,
     "corporate_action": CorporateActionSchema,
     "corporate_action_coverage": CorporateActionCoverageSchema,
+    "text_documents": TextDocumentsSchema,
+    "text_features": TextFeaturesSchema,
 }

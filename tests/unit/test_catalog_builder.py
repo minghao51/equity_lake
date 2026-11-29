@@ -79,7 +79,62 @@ class TestEdges:
 
 class TestDatasets:
     def test_dataset_count(self, catalog: Catalog) -> None:
-        assert len(catalog.datasets) == 18
+        assert len(catalog.datasets) == 20
+
+    def test_silver_text_documents_is_cataloged_with_its_admission_contract(self, catalog: Catalog) -> None:
+        """A1: the clocked text table is cataloged where the auditor expects it."""
+        documents = next(dataset for dataset in catalog.datasets if dataset.name == "text_documents")
+        assert documents.layer == "silver"
+        assert documents.path == "data/lake/02_silver/text_documents/"
+        assert documents.format == "delta"
+        assert documents.partition == "filed_on"
+        columns = {column.name: column.dtype for column in documents.columns}
+        expected = {
+            "market": "string",
+            "mic": "string",
+            "symbol": "string",
+            "document_id": "string",
+            "section": "string",
+            "source": "string",
+            "source_available_at": "datetime",
+            "evidence_kind": "string",
+            "content_digest": "string",
+            "revision_of": "string",
+            "filed_on": "date",
+            "char_count": "int32",
+            "fetched_at": "datetime",
+        }
+        assert {name: columns.get(name) for name in expected} == expected
+
+    def test_silver_text_features_is_cataloged_with_its_version_contract(self, catalog: Catalog) -> None:
+        """A2: the versioned feature table is cataloged next to the admission record."""
+        features = next(dataset for dataset in catalog.datasets if dataset.name == "text_features")
+        assert features.layer == "silver"
+        assert features.path == "data/lake/02_silver/text_features/"
+        assert features.format == "delta"
+        assert features.partition == "feature_version"
+        columns = {column.name: column.dtype for column in features.columns}
+        expected = {
+            "market": "string",
+            "mic": "string",
+            "symbol": "string",
+            "document_id": "string",
+            "section": "string",
+            "content_digest": "string",
+            "feature_version": "string",
+            "text_char_count_log": "float64",
+            "text_sentence_count": "int32",
+            "text_mean_sentence_len": "float64",
+            "text_numeric_density": "float64",
+            "text_repeated_ngram_ratio": "float64",
+            "text_uncertainty_count": "int32",
+            "text_negation_count": "int32",
+            "text_risk_term_count": "int32",
+            "text_litigation_term_count": "int32",
+            "text_section_share": "float64",
+            "text_filing_lag_days": "int32",
+        }
+        assert {name: columns.get(name) for name in expected} == expected
 
     def test_silver_corporate_action_coverage_is_cataloged_but_tracking_is_auxiliary(self, catalog: Catalog) -> None:
         coverage = next(dataset for dataset in catalog.datasets if dataset.name == "corporate_action_coverage")

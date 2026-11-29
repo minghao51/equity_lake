@@ -89,6 +89,8 @@ class TestPathConventions:
             rel(source_paths["SILVER_SEC_FINANCIALS_DIR"]),
             rel(source_paths["SILVER_CORPORATE_ACTIONS_DIR"]),
             rel(source_paths["SILVER_CORPORATE_ACTIONS_DIR"].parent / "corporate_action_coverage"),
+            rel(source_paths["SILVER_TEXT_DOCUMENTS_DIR"]),
+            rel(source_paths["SILVER_TEXT_FEATURES_DIR"]),
             rel(source_paths["GOLD_FEATURES_DIR"]),
             rel(source_paths["PLATINUM_PREDICTIONS_DIR"]),
         }

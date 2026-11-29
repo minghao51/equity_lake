@@ -18,6 +18,7 @@ from equity_lake.core.availability import VendorEventCoverageProof
 from equity_lake.core.config import TickerConfig
 from equity_lake.core.instruments import (  # pyright: ignore[reportMissingImports] -- source import verified by uv
     IDENTITY_SCHEMA_VERSION,
+    MARKET_MICS,
     InstrumentIdentityError,
     InstrumentKey,
     LegacyIdentityUnavailableError,
@@ -110,6 +111,23 @@ class TransientError(Exception):
 
 def _empty_frame() -> pl.DataFrame:
     return pl.DataFrame()
+
+
+def declared_instrument_scope(market: str, mic: str) -> tuple[str, str]:
+    """Normalize the ``(market, MIC)`` scope a caller asserts for a text source.
+
+    Text sources publish no venue: EDGAR and Finnhub state a ticker, never an
+    exchange, and a ticker's venue cannot be recovered from its spelling. So the
+    scope is taken from the caller verbatim and only *checked* here — an
+    unsupported MIC for the market raises instead of being corrected, and an
+    empty MIC stays empty (the row then carries incomplete identity, which the
+    silver admission gate refuses by name rather than guessing a venue).
+    """
+    canonical = canonical_market(market)
+    normalized = mic.strip().upper()
+    if normalized and normalized not in MARKET_MICS[canonical]:
+        raise ValueError(f"MIC {normalized!r} is not a venue of {canonical!r}; the caller must assert one of {sorted(MARKET_MICS[canonical])}")
+    return canonical, normalized
 
 
 def standardize_columns(
@@ -657,5 +675,6 @@ __all__ = [
     "TransientError",
     "YFinanceBaseFetcher",
     "_empty_frame",
+    "declared_instrument_scope",
     "standardize_columns",
 ]

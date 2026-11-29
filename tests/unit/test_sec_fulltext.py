@@ -1,14 +1,18 @@
 """Tests for the SEC EDGAR full-text filing fetcher."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 import httpx
 import pytest
 
-from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS, EVIDENCE_KIND_PUBLICATION_DATE_ONLY
-from equity_lake.sources.sec_fulltext import SECFilingFetcher
+from equity_lake.core.schemas import (
+    BRONZE_ARTICLE_COLUMNS,
+    EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+    EVIDENCE_KIND_SOURCE_ISSUED,
+)
+from equity_lake.sources.sec_fulltext import SECFilingFetcher, filing_clock, parse_acceptance_clock
 
 
 @pytest.fixture(autouse=True)
@@ -181,10 +185,10 @@ class TestSECFilingFetch:
 
 
 def test_filing_rows_record_a_date_only_clock() -> None:
-    """A0-2: EDGAR's filing date gives date-only evidence, and it is recorded as such.
+    """EDGAR's filing date alone gives date-only evidence, and it is recorded as such.
 
-    ``published_at`` is the filing date at midnight because this fetch never
-    reads an acceptance datetime; the row must not claim a source timestamp.
+    ``published_at`` is the filing date at midnight only when no acceptance clock is
+    available; the row must not claim a source timestamp it never read.
     """
     fetcher = SECFilingFetcher(tickers=["AAPL"])
     fetcher._ticker_cik_cache = {"AAPL": 320193}
@@ -204,3 +208,69 @@ def test_filing_rows_record_a_date_only_clock() -> None:
         assert row["evidence_kind"] == EVIDENCE_KIND_PUBLICATION_DATE_ONLY
         assert row["published_at"].hour == 0
         assert row["published_at"].date() == date(2024, 1, 15)
+
+
+class TestAcceptanceClock:
+    """A1: EDGAR's ``acceptanceDateTime`` is the filing's source-issued publication clock."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            # EDGAR's own shape: offset, six fractional-second digits.
+            ("2024-01-15T16:05:22.000000-05:00", datetime(2024, 1, 15, 21, 5, 22)),
+            # A ``Z`` suffix (and fractional seconds with it) is the same instant.
+            ("2024-01-15T21:05:22Z", datetime(2024, 1, 15, 21, 5, 22)),
+            ("2024-01-15T21:05:22.123456Z", datetime(2024, 1, 15, 21, 5, 22, 123456)),
+            # A summer filing carries -04:00; the conversion is not hardcoded to -05:00.
+            ("2024-07-15T16:05:22.000000-04:00", datetime(2024, 7, 15, 20, 5, 22)),
+        ],
+    )
+    def test_acceptance_values_parse_to_naive_utc(self, raw: str, expected: datetime) -> None:
+        """Falsified by: dropping the offset (which would shift every clock by hours)."""
+        assert parse_acceptance_clock(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["", "   ", "2024-01-15", "2024-01-15T16:05:22", "not-a-date", None])
+    def test_a_non_clock_value_answers_none(self, raw: object) -> None:
+        """Falsified by: reading midnight into a bare date or inventing a zone."""
+        assert parse_acceptance_clock(raw) is None
+
+    def test_the_accepted_clock_is_source_issued_evidence(self) -> None:
+        """Falsified by: keeping ``publication_date_only`` once a real clock was read."""
+        filing = {
+            "filing_date": date(2024, 1, 15),
+            "form_type": "10-K",
+            "accession": "0000320193-24-000001",
+            "primary_doc": "aapl.htm",
+            "accepted": "2024-01-15T16:05:22.000000-05:00",
+        }
+        clock, kind = filing_clock(filing)
+        assert clock == datetime(2024, 1, 15, 21, 5, 22)
+        assert kind == EVIDENCE_KIND_SOURCE_ISSUED
+
+    def test_the_fallback_is_labelled_date_only(self) -> None:
+        """Falsified by: an unlabelled midnight fallback becoming timestamp evidence."""
+        filing = {"filing_date": date(2024, 1, 15), "form_type": "10-K", "accession": "acc", "primary_doc": "aapl.htm"}
+        clock, kind = filing_clock(filing)
+        assert clock == datetime(2024, 1, 15)
+        assert kind == EVIDENCE_KIND_PUBLICATION_DATE_ONLY
+
+    def test_the_submissions_index_carries_the_acceptance_column(self) -> None:
+        """Falsified by: reading ``filingDate`` only, which yields no time of day."""
+        payload = {
+            "filings": {
+                "recent": {
+                    "filingDate": ["2024-01-15"],
+                    "form": ["10-K"],
+                    "accessionNumber": ["0000320193-24-000001"],
+                    "primaryDocument": ["aapl-20230930.htm"],
+                    "acceptanceDateTime": ["2024-01-15T16:05:22.000000-05:00"],
+                }
+            }
+        }
+        fetcher = SECFilingFetcher(tickers=["AAPL"])
+        response = httpx.Response(200, json=payload, request=httpx.Request("GET", "https://data.sec.gov/x"))
+
+        with patch("httpx.Client.get", return_value=response):
+            filings = fetcher._get_recent_filings(320193, date(2024, 1, 1), date(2024, 6, 1))
+
+        assert [filing["accepted"] for filing in filings] == ["2024-01-15T16:05:22.000000-05:00"]

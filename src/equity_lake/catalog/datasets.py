@@ -27,6 +27,8 @@ from equity_lake.core.paths import (
     SILVER_SEC_EXTRACTIONS_DIR,
     SILVER_SEC_FINANCIALS_DIR,
     SILVER_SOCIAL_SENTIMENT_DIR,
+    SILVER_TEXT_DOCUMENTS_DIR,
+    SILVER_TEXT_FEATURES_DIR,
     US_EQUITY_DIR,
 )
 from equity_lake.core.schemas import (
@@ -41,6 +43,8 @@ from equity_lake.core.schemas import (
     SILVER_ARTICLE_COLUMNS,
     SOCIAL_COLUMNS,
     STANDARD_COLUMNS,
+    TEXT_DOCUMENT_COLUMNS,
+    TEXT_FEATURE_COLUMNS,
 )
 
 
@@ -101,6 +105,25 @@ _DTYPE_MAP: dict[str, str] = {
     "sentiment_label": "string",
     "consensus_label": "string",
     "article_id": "string",
+    "document_id": "string",
+    "section": "string",
+    "content_digest": "string",
+    "revision_of": "string",
+    "char_count": "int32",
+    "filed_on": "date",
+    # Deterministic text features (plan 20261128-01, stage A2).
+    "feature_version": "string",
+    "text_char_count_log": "float64",
+    "text_sentence_count": "int32",
+    "text_mean_sentence_len": "float64",
+    "text_numeric_density": "float64",
+    "text_repeated_ngram_ratio": "float64",
+    "text_uncertainty_count": "int32",
+    "text_negation_count": "int32",
+    "text_risk_term_count": "int32",
+    "text_litigation_term_count": "int32",
+    "text_section_share": "float64",
+    "text_filing_lag_days": "int32",
     "source_type": "string",
     "source_name": "string",
     "source_url": "string",
@@ -348,6 +371,40 @@ SILVER_DATASETS: list[DatasetEntry] = [
         "corporate-action schema; input for read-time split-only adjustment (ADR-0015).",
         format="delta",
         columns=_columns_from_list(CORPORATE_ACTION_COLUMNS),
+    ),
+    DatasetEntry(
+        name="text_documents",
+        layer="silver",
+        path=_rel_path(SILVER_TEXT_DOCUMENTS_DIR),
+        description=(
+            f"Clocked source-text admission record ({_list_to_str(TEXT_DOCUMENT_COLUMNS)}). "
+            "One row per filing section: declared instrument identity, source document id and section, "
+            "the source-issued publication clock (evidence_kind is the strict clock vocabulary, never a "
+            "date-only fallback), sha256 content digest, character count and filing date. Bodies stay in "
+            "bronze; no downstream stage reads one. Merged on "
+            "(market, mic, symbol, document_id, section, content_digest), so re-ingesting unchanged text is "
+            "a no-op and changed text is a new row."
+        ),
+        format="delta",
+        partition="filed_on",
+        columns=_columns_from_list(TEXT_DOCUMENT_COLUMNS),
+    ),
+    DatasetEntry(
+        name="text_features",
+        layer="silver",
+        path=_rel_path(SILVER_TEXT_FEATURES_DIR),
+        description=(
+            f"Deterministic per-section text counts ({_list_to_str(TEXT_FEATURE_COLUMNS)}). "
+            "Computed by pure functions from an admitted section body — no model, no embedding, no LLM and no "
+            "network — and stamped with feature_version (text-v1), so a lexicon or formula change is an additive "
+            "row set instead of a silent rewrite of history. Features exist only for documents admitted by "
+            "text_documents: a refused document yields no row at all, never a zero. Merged on "
+            "(market, mic, symbol, document_id, section, content_digest, feature_version); bodies stay in bronze "
+            "and no reader downstream of this table sees one."
+        ),
+        format="delta",
+        partition="feature_version",
+        columns=_columns_from_list(TEXT_FEATURE_COLUMNS),
     ),
     DatasetEntry(
         name="corporate_action_coverage",

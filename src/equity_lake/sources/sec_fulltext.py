@@ -27,8 +27,9 @@ from equity_lake.core.polars_utils import ensure_columns
 from equity_lake.core.schemas import (
     BRONZE_ARTICLE_COLUMNS,
     EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+    EVIDENCE_KIND_SOURCE_ISSUED,
 )
-from equity_lake.sources.base import MarketDataFetcher, _empty_frame
+from equity_lake.sources.base import MarketDataFetcher, _empty_frame, declared_instrument_scope
 
 logger = structlog.get_logger()
 
@@ -56,7 +57,9 @@ class SECFilingFetcher(MarketDataFetcher):
 
     Each filing section becomes one row in ``BRONZE_ARTICLE_COLUMNS`` format
     with ``source_type="sec_filing"``. Section metadata (filing type, section
-    name, accession number) is stored in ``source_metadata`` as JSON.
+    name, accession number) is stored in ``source_metadata`` as JSON, and the
+    joinable identity (``market``/``mic``/``symbol``/``document_id``/``section``)
+    is stamped on the columns from the caller-asserted scope.
     """
 
     source_name = "sec"  # shared SEC fair-access quota
@@ -70,6 +73,8 @@ class SECFilingFetcher(MarketDataFetcher):
         lookback_days: int = MAX_FILING_LOOKBACK_DAYS,
         retry_attempts: int = 3,
         retry_delay: float = 1.0,
+        market: str = "us_equity",
+        mic: str = "",
     ):
         super().__init__(retry_attempts, retry_delay)
         self.tickers = tickers or []
@@ -79,8 +84,19 @@ class SECFilingFetcher(MarketDataFetcher):
             raise ValueError(
                 "SEC_USER_AGENT environment variable is required. Set it to 'CompanyName AdminEmail@example.com' per SEC fair-access policy."
             )
+        # Instrument scope is declared, never inferred: EDGAR states a ticker and a CIK
+        # but no venue, and a filing's exchange cannot be recovered from its name. The
+        # caller asserts the venue; an unasserted MIC stays empty (identity missing at
+        # the silver gate) instead of being guessed from an exchange label.
+        self.instrument_market, self.instrument_mic = declared_instrument_scope(market, mic)
         self.lookback_days = lookback_days
         self._ticker_cik_cache: dict[str, int] = {}
+        if not self.instrument_mic:
+            logger.warning(
+                "sec_instrument_mic_unasserted",
+                market=self.instrument_market,
+                detail="rows carry no MIC, so the silver text_documents gate will refuse them as identity missing",
+            )
         logger.info("Initialized SECFilingFetcher", ticker_count=len(self.tickers), lookback_days=lookback_days)
 
     def fetch(self, trading_date: date) -> pl.DataFrame:
@@ -159,9 +175,13 @@ class SECFilingFetcher(MarketDataFetcher):
             forms: list[str] = recent.get("form", [])
             accessions: list[str] = recent.get("accessionNumber", [])
             primary_docs: list[str] = recent.get("primaryDocument", [])
+            # EDGAR's acceptance datetime lives in the same ``recent`` block as
+            # ``filingDate``. It is the source's own publication clock; the filing
+            # date alone is a day, not a time.
+            acceptance_dates: list[str] = recent.get("acceptanceDateTime", []) or [""] * len(filing_dates)
 
             results: list[dict[str, Any]] = []
-            for fd, form, acc, doc in zip(filing_dates, forms, accessions, primary_docs, strict=False):
+            for fd, form, acc, doc, accepted in zip(filing_dates, forms, accessions, primary_docs, acceptance_dates, strict=False):
                 if form not in TARGET_FORM_TYPES:
                     continue
                 filing_day = date.fromisoformat(fd)
@@ -173,6 +193,7 @@ class SECFilingFetcher(MarketDataFetcher):
                         "form_type": form,
                         "accession": acc,
                         "primary_doc": doc,
+                        "accepted": accepted,
                     }
                 )
             return results
@@ -203,6 +224,7 @@ class SECFilingFetcher(MarketDataFetcher):
 
             now = datetime.now(UTC).replace(tzinfo=None)
             filing_date = filing["filing_date"]
+            published_at, evidence_kind = filing_clock(filing)
             results: list[dict[str, Any]] = []
 
             for section_type, body in sections:
@@ -218,22 +240,24 @@ class SECFilingFetcher(MarketDataFetcher):
                 results.append(
                     {
                         "article_id": article_id,
+                        # Declared instrument scope (see __init__): the venue is the
+                        # caller's assertion, never an EDGAR-derived guess.
+                        "market": self.instrument_market,
+                        "mic": self.instrument_mic,
+                        "symbol": ticker,
+                        "document_id": accession,
+                        "section": section_type,
                         "source_type": "sec_filing",
                         "source_name": "sec_edgar",
                         "source_url": doc_url,
                         "title": f"{ticker} {filing['form_type']} — {section_type.replace('_', ' ').title()}",
                         "body": body[:MAX_SECTION_CHARS],
                         "author": "",
-                        "published_at": datetime.combine(filing_date, datetime.min.time()),
+                        "published_at": published_at,
                         "fetched_at": now,
                         "source_metadata": json.dumps(metadata),
                         "date": filing_date,
-                        # The filing index supplies a date only: this fetch never
-                        # reads EDGAR's acceptance datetime, so midnight here is
-                        # date-only evidence, not a source timestamp (ADR-0015
-                        # decision 4; R1 audit rejects this value as proof of
-                        # first public availability).
-                        "evidence_kind": EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+                        "evidence_kind": evidence_kind,
                     }
                 )
             return results
@@ -280,6 +304,46 @@ class SECFilingFetcher(MarketDataFetcher):
         return sections
 
 
+def parse_acceptance_clock(value: Any) -> datetime | None:
+    """EDGAR's ``acceptanceDateTime`` as naive UTC, or ``None`` when it is not a clock.
+
+    EDGAR emits an offset-bearing ISO 8601 value
+    (``2024-01-15T16:05:22.000000-05:00``); a ``Z`` suffix and fractional seconds
+    are accepted by :meth:`datetime.fromisoformat` directly. A bare date, an empty
+    value and a zone-less value all answer ``None``: without an offset the value
+    does not say when it happened, and this function never invents the zone.
+    The result is naive UTC because that is the bronze storage convention for
+    ``published_at`` (see :mod:`equity_lake.core.schemas`).
+    """
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC).replace(tzinfo=None)
+
+
+def filing_clock(filing: dict[str, Any]) -> tuple[datetime, str]:
+    """The filing's publication clock and the evidence kind it supports.
+
+    ``acceptanceDateTime`` is EDGAR's own record of when the submission was
+    accepted, so it is ``source_issued`` evidence. When that value is absent or
+    unparseable the fetch falls back to the filing date at midnight and records
+    ``publication_date_only``: midnight is a *date*, not a clock, because nothing
+    in the filing index says the document was visible at 00:00 (ADR-0015 decision
+    4; the R1 availability audit rejects such a value as proof of first public
+    availability, and stage A1's silver gate refuses it outright).
+    """
+    accepted = parse_acceptance_clock(filing.get("accepted"))
+    if accepted is not None:
+        return accepted, EVIDENCE_KIND_SOURCE_ISSUED
+    return datetime.combine(filing["filing_date"], datetime.min.time()), EVIDENCE_KIND_PUBLICATION_DATE_ONLY
+
+
 def _strip_html_tags(html: str) -> str:
     import html as html_module
 
@@ -289,4 +353,4 @@ def _strip_html_tags(html: str) -> str:
     return clean
 
 
-__all__ = ["SECFilingFetcher"]
+__all__ = ["SECFilingFetcher", "filing_clock", "parse_acceptance_clock"]

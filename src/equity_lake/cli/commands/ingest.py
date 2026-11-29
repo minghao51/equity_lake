@@ -135,12 +135,26 @@ def sentiment(
 def transcripts(
     date_str: Annotated[str | None, typer.Option("--date", help="Trading date")] = None,
     tickers: Annotated[str | None, typer.Option("--tickers", "-t", help="Comma-separated tickers")] = None,
+    market: Annotated[str, typer.Option("--market", help="Price market the issuers belong to (ADR-0010 long key)")] = "us_equity",
+    mic: Annotated[
+        str,
+        typer.Option("--mic", help="Exchange MIC you assert for these issuers (e.g. XNAS); never inferred from an exchange name"),
+    ] = "",
     dry_run: Annotated[bool, typer.Option("--dry-run/--no-dry-run", help="Skip writes")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Debug logging")] = False,
 ) -> None:
     """Fetch earnings call transcripts from Finnhub (key from FINNHUB_API_KEY)."""
     from equity_lake.core.paths import BRONZE_RAW_ARTICLES_DIR
     from equity_lake.sources.transcripts import EarningsTranscriptFetcher
+
+    # Finnhub states a symbol, never a venue; the operator asserts the MIC (A1).
+    asserted_mic = mic.strip().upper()
+    if not asserted_mic:
+        typer.secho(
+            "--mic is required: the transcript source states no venue, so the operator asserts one (e.g. --mic XNAS).",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
 
     _run_finnhub_command(
         name="transcripts",
@@ -151,6 +165,7 @@ def transcripts(
         fetcher_factory=EarningsTranscriptFetcher,
         dataset_path=BRONZE_RAW_ARTICLES_DIR,
         schema_market="us_earnings_transcripts",
+        fetch_kwargs={"market": market, "mic": asserted_mic},
     )
 
 
@@ -182,11 +197,20 @@ def sec_filings(
     date_str: Annotated[str | None, typer.Option("--date", help="Trading date")] = None,
     tickers: Annotated[str | None, typer.Option("--tickers", "-t", help="Comma-separated tickers")] = None,
     lookback_days: Annotated[int, typer.Option("--lookback", help="Filing lookback days")] = 120,
+    market: Annotated[str, typer.Option("--market", help="Price market the filings belong to (ADR-0010 long key)")] = "us_equity",
+    mic: Annotated[
+        str,
+        typer.Option("--mic", help="Exchange MIC you assert for these issuers (e.g. XNAS); never inferred from an exchange name"),
+    ] = "",
     process_silver: Annotated[
         bool,
         typer.Option("--process", help="Unavailable until SEC processing has bounded provider actual-cost reporting"),
     ] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run/--no-dry-run", help="Skip writes")] = False,
+    lake_dir: Annotated[
+        str | None,
+        typer.Option("--lake-dir", help="Explicit lake root inside data/ (default: canonical data/lake). Never mixed with the demo root"),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Debug logging")] = False,
 ) -> None:
     """Fetch SEC 10-K/10-Q filings; --process currently fails closed without bounded cost reporting."""
@@ -201,14 +225,28 @@ def sec_filings(
 
     from equity_lake.core.dates import resolve_trading_date
     from equity_lake.core.logging import timer
+    from equity_lake.ingestion.text_documents import build_text_documents, summarize, write_text_documents
     from equity_lake.ingestion.writers import upsert_dataset
     from equity_lake.sources.sec_fulltext import SECFilingFetcher
+
+    # The venue is the operator's assertion (A1): EDGAR states a ticker and a CIK and
+    # nothing about where it trades, so the MIC is required here and never derived.
+    asserted_mic = mic.strip().upper()
+    if not asserted_mic:
+        typer.secho(
+            "--mic is required: the SEC source states no venue, so the operator asserts one (e.g. --mic XNAS). "
+            "Filing rows without it would carry incomplete identity and be refused downstream.",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
+    selected_lake = _resolve_lake_dir(lake_dir)
+    _require_real_root_scope([market], selected_lake)
 
     trading_date = resolve_trading_date(date_str)
     ticker_list = _parse_comma_list(tickers)
 
     with timer("fetch_sec"):
-        fetcher = SECFilingFetcher(tickers=ticker_list, lookback_days=lookback_days)
+        fetcher = SECFilingFetcher(tickers=ticker_list, lookback_days=lookback_days, market=market, mic=asserted_mic)
         df = fetcher.fetch(trading_date)
 
     if df.is_empty():
@@ -219,10 +257,36 @@ def sec_filings(
 
     if not dry_run:
         with timer("write_bronze"):
-            bronze_ok = upsert_dataset(df, "01_bronze/raw_articles", trading_date)
+            bronze_ok = upsert_dataset(df, "01_bronze/raw_articles", trading_date, lake_dir=selected_lake)
         if not bronze_ok:
             typer.secho("Failed to write SEC bronze data", fg=typer.colors.RED)
             raise typer.Exit(1)
+
+    # The admission gate runs on every row, dry run included: a refusal is reported and
+    # counted whether or not anything was written, and only admitted rows reach silver.
+    with timer("build_text_documents"):
+        batch = build_text_documents(df)
+    written = False
+    if batch.admitted_count:
+        with timer("write_text_documents"):
+            written = write_text_documents(batch, trading_date, lake_dir=selected_lake, dry_run=dry_run)
+        if not written and not dry_run:
+            typer.secho("Failed to write SEC text_documents", fg=typer.colors.RED)
+            raise typer.Exit(1)
+
+    scope = " [DRY RUN — nothing written]" if dry_run else ""
+    typer.echo(f"text_documents: {batch.admitted_count} admitted, {batch.refused_count} refused{scope}")
+    for line in summarize(batch):
+        typer.echo(line)
+    if batch.refused:
+        typer.secho(
+            "text_documents admission refused rows; nothing refused was written",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
+    if not dry_run and not batch.admitted_count:
+        typer.secho("No admissible SEC section to write", fg=typer.colors.YELLOW)
+        return
 
     typer.secho("SEC filing ingestion complete", fg=typer.colors.GREEN)
 

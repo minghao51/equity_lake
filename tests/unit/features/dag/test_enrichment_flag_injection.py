@@ -115,7 +115,13 @@ def test_every_forwarded_flag_belongs_to_a_node() -> None:
 
 def test_known_flags_are_the_wired_ones() -> None:
     """Pin the surviving opt-in set so a removal or addition is deliberate."""
-    assert sorted(_node_flags()) == ["enable_analyst_ratings", "enable_enriched_sentiment", "enable_macro", "enable_sec_features"]
+    assert sorted(_node_flags()) == [
+        "enable_analyst_ratings",
+        "enable_enriched_sentiment",
+        "enable_macro",
+        "enable_sec_features",
+        "enable_text_features",
+    ]
 
 
 def test_removed_vendor_sentiment_flags_return_to_no_node() -> None:

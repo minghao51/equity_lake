@@ -40,3 +40,9 @@ monitoring:
 #     finnhub: 50              # shared by news + social-sentiment fetchers
 #     sec: 8                   # SEC fair-access guidance (~10 req/s max)
 #     reddit: 30
+
+# Opt-in feature switches. Every switch defaults to off, so silence in this file
+# never enables an enrichment whose clocks are unproven.
+features:
+  # Deterministic text features (plan 20261128-01, stage A3). Off by default.
+  enable_text_features: false

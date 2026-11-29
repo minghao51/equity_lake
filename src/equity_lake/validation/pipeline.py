@@ -137,6 +137,10 @@ class ValidationPipeline:
             # bypassed: a false supported claim still never passes the write boundary.
             *PRICE_PROVENANCE_COLUMNS,
         }
+        if data_type == "text_documents":
+            # A1: no revision has a predecessor yet, and the fetch clock is ingest
+            # metadata rather than source evidence, so null is the honest state.
+            optional_columns = optional_columns | {"revision_of", "fetched_at"}
         null_cols = [column for column, count in null_counts.items() if count == row_count and column not in optional_columns]
         if null_cols:
             errors.append(f"Columns with all null values: {null_cols}")

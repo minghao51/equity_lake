@@ -233,6 +233,20 @@ BRONZE_EVIDENCE_KINDS = (EVIDENCE_KIND_SOURCE_ISSUED, EVIDENCE_KIND_PUBLICATION_
 
 BRONZE_ARTICLE_COLUMNS = [
     "article_id",
+    # Declared instrument identity (A1, ADR-0016 vocabulary). A fetcher stamps
+    # these from the scope its caller asserts; nothing here is derived from a
+    # ticker spelling or an exchange name, and a venue the caller did not assert
+    # stays empty rather than guessed.
+    "market",
+    "mic",
+    "symbol",
+    # Source-level document identity: the SEC accession number for filings, the
+    # vendor event id for transcripts. ``section`` is the source's own section
+    # code (the filing Item) and is empty when the source publishes no sections.
+    # Identity lives in columns, not only inside ``source_metadata``: text that
+    # lands without a joinable identity cannot be admitted downstream.
+    "document_id",
+    "section",
     "source_type",
     "source_name",
     "source_url",
@@ -266,6 +280,108 @@ SILVER_ARTICLE_COLUMNS = [
     # date-only clock; dropping it here would launder midnight into a timestamp.
     "evidence_kind",
 ]
+
+# ---------------------------------------------------------------------------
+# Silver text-document admission contract (plan 20261128-01, stage A1)
+# ---------------------------------------------------------------------------
+
+#: The bronze ``evidence_kind`` value that qualifies a text row for admission: the
+#: source stated a clock carrying a time-of-day. Nothing else is admitted.
+TEXT_DOCUMENT_ADMITTED_BRONZE_EVIDENCE_KIND = EVIDENCE_KIND_SOURCE_ISSUED
+#: The clock evidence an admitted ``text_documents`` row records. The silver table
+#: speaks the strict clock-gate vocabulary
+#: (:data:`~equity_lake.core.source_clock.SOURCE_ISSUED_CLOCK_KINDS`) so its own
+#: auditor, ``devtools/audit_text_availability``, admits the rows it admits;
+#: bronze's ``source_issued`` means exactly "the source published this at a stated
+#: time". Only this single value is ever written.
+TEXT_DOCUMENT_EVIDENCE_KIND = "source_publication"
+TEXT_DOCUMENT_EVIDENCE_KINDS = (TEXT_DOCUMENT_EVIDENCE_KIND,)
+
+TEXT_DOCUMENT_COLUMNS = [
+    *INSTRUMENT_IDENTITY_COLUMNS,
+    "document_id",
+    "section",
+    "source",
+    # Source-issued publication clock, timezone-aware UTC. A naive or date-only
+    # value is refused at the write boundary, never repaired (ADR-0015 decision 4).
+    "source_available_at",
+    "evidence_kind",
+    # sha256 of the section body: the only carrier of "what this document is", so a
+    # re-fetch of unchanged text is the same row and changed text is a new one.
+    "content_digest",
+    # Nullable: a later revision of the same (document_id, section) names the digest
+    # it supersedes. A1 stores null; the column exists so a revision can say so.
+    "revision_of",
+    "filed_on",
+    "char_count",
+    "fetched_at",
+]
+#: Merge key. ``content_digest`` is part of it: identical text at a new clock is the
+#: same document, and different text is a revision, not an update.
+TEXT_DOCUMENT_KEY_COLUMNS = ["market", "mic", "symbol", "document_id", "section", "content_digest"]
+TEXT_DOCUMENT_SCHEMA: dict[str, pl.DataType] = {
+    "market": pl.String(),
+    "mic": pl.String(),
+    "symbol": pl.String(),
+    "document_id": pl.String(),
+    "section": pl.String(),
+    "source": pl.String(),
+    "source_available_at": pl.Datetime("us", "UTC"),
+    "evidence_kind": pl.String(),
+    "content_digest": pl.String(),
+    "revision_of": pl.String(),
+    "filed_on": pl.Date(),
+    "char_count": pl.Int32(),
+    "fetched_at": pl.Datetime("us"),
+}
+
+# ---------------------------------------------------------------------------
+# Silver deterministic text features (plan 20261128-01, stage A2)
+# ---------------------------------------------------------------------------
+
+#: Column-name prefix every emitted feature carries, so a text-derived value is
+#: recognizable by name and cannot be mistaken for a price or vendor field.
+TEXT_FEATURE_PREFIX = "text_"
+#: Keys that identify the *document* a feature row describes plus the version of the
+#: pure functions that produced the values. ``content_digest`` ties the row to the exact
+#: bytes, so a re-fetch of unchanged text recomputes the same row and a changed body is a
+#: new row (never an overwrite of history).
+TEXT_FEATURE_KEY_COLUMNS = [*TEXT_DOCUMENT_KEY_COLUMNS, "feature_version"]
+TEXT_FEATURE_VALUE_COLUMNS = [
+    # ln(1 + characters) — length, compressed so a long Item 1A cannot dominate a fit.
+    "text_char_count_log",
+    "text_sentence_count",
+    "text_mean_sentence_len",
+    "text_numeric_density",
+    "text_repeated_ngram_ratio",
+    "text_uncertainty_count",
+    "text_negation_count",
+    "text_risk_term_count",
+    "text_litigation_term_count",
+    "text_section_share",
+    "text_filing_lag_days",
+]
+TEXT_FEATURE_COLUMNS = [*TEXT_FEATURE_KEY_COLUMNS, *TEXT_FEATURE_VALUE_COLUMNS]
+TEXT_FEATURE_SCHEMA: dict[str, pl.DataType] = {
+    "market": pl.String(),
+    "mic": pl.String(),
+    "symbol": pl.String(),
+    "document_id": pl.String(),
+    "section": pl.String(),
+    "content_digest": pl.String(),
+    "feature_version": pl.String(),
+    "text_char_count_log": pl.Float64(),
+    "text_sentence_count": pl.Int32(),
+    "text_mean_sentence_len": pl.Float64(),
+    "text_numeric_density": pl.Float64(),
+    "text_repeated_ngram_ratio": pl.Float64(),
+    "text_uncertainty_count": pl.Int32(),
+    "text_negation_count": pl.Int32(),
+    "text_risk_term_count": pl.Int32(),
+    "text_litigation_term_count": pl.Int32(),
+    "text_section_share": pl.Float64(),
+    "text_filing_lag_days": pl.Int32(),
+}
 
 ANALYST_RATING_COLUMNS = [
     "ticker",
@@ -366,4 +482,15 @@ __all__ = [
     "SILVER_ARTICLE_COLUMNS",
     "SOCIAL_COLUMNS",
     "STANDARD_COLUMNS",
+    "TEXT_DOCUMENT_ADMITTED_BRONZE_EVIDENCE_KIND",
+    "TEXT_DOCUMENT_COLUMNS",
+    "TEXT_DOCUMENT_EVIDENCE_KIND",
+    "TEXT_DOCUMENT_EVIDENCE_KINDS",
+    "TEXT_DOCUMENT_KEY_COLUMNS",
+    "TEXT_DOCUMENT_SCHEMA",
+    "TEXT_FEATURE_COLUMNS",
+    "TEXT_FEATURE_KEY_COLUMNS",
+    "TEXT_FEATURE_PREFIX",
+    "TEXT_FEATURE_SCHEMA",
+    "TEXT_FEATURE_VALUE_COLUMNS",
 ]

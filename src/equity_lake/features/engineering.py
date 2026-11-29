@@ -199,6 +199,7 @@ class FeatureEngineer:
         include_enriched_sentiment: bool = False,
         include_analyst_ratings: bool = False,
         include_sec_features: bool = False,
+        include_text_features: bool | None = None,
         normalize_cross_sectional: bool = False,
         diagnostics: dict[str, Any] | None = None,
         instruments: Sequence[InstrumentKey] | None = None,
@@ -215,6 +216,12 @@ class FeatureEngineer:
         automatically by :meth:`FeaturePipeline.compute_enriched` based on the
         ``include_*`` flags. The legacy ``merge_*`` methods on this class are
         deprecated and should not be called directly.
+
+        ``include_text_features`` is tri-state and forwarded verbatim to
+        :meth:`FeaturePipeline.compute_enriched`: ``None`` (the default) keeps the
+        operator switch in ``Settings.features.enable_text_features`` authoritative —
+        the pre-existing behaviour — while an explicit ``True``/``False`` lets a caller
+        build the two arms of a text ablation from one engineer (plan 20261128-01 A4).
 
         Args:
             diagnostics: Optional out-dict filled with per-ticker exclusion
@@ -385,6 +392,9 @@ class FeatureEngineer:
                 include_enriched_sentiment,
                 include_analyst_ratings,
                 include_sec_features,
+                # An explicit text request must reach the DAG on its own, otherwise
+                # asking for text only would silently return a frame without it.
+                include_text_features is True,
             ]
         )
         # Enrichment readers require composite source identity and trusted
@@ -408,6 +418,7 @@ class FeatureEngineer:
                         enable_analyst_ratings=include_analyst_ratings,
                         enable_sec_features=include_sec_features,
                         enable_macro=include_macro,
+                        enable_text_features=include_text_features,
                     )
                 )
             features_df = pl.concat(enriched_parts, how="vertical_relaxed")

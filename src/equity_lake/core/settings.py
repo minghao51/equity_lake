@@ -148,6 +148,22 @@ class SourcesSettings(BaseModel):
     )
 
 
+class FeaturesSettings(BaseModel):
+    """Opt-in feature switches that are safe to leave to configuration.
+
+    Overridable via ``EQUITY_FEATURES__*`` or ``config/settings.yaml``. Every field here
+    defaults to off: an enrichment that cannot prove its clocks must never run because a
+    config file was silent. ``enable_text_features`` gates the deterministic text
+    enrichment (plan 20261128-01, stage A3) — off by default, so the technical feature
+    schema is unchanged unless an operator asks for the text block.
+    """
+
+    enable_text_features: bool = Field(
+        default=False,
+        description="Add the as-of deterministic text features (text_*) to the enriched feature frame.",
+    )
+
+
 class ConsoleSettings(BaseModel):
     """The one configured private location the loopback P03 console reads (display-only).
 
@@ -174,6 +190,7 @@ class Settings(BaseSettings):
     s3_sync: S3SyncSettings = Field(default_factory=S3SyncSettings)
     sources: SourcesSettings = Field(default_factory=SourcesSettings)
     console: ConsoleSettings = Field(default_factory=ConsoleSettings)
+    features: FeaturesSettings = Field(default_factory=FeaturesSettings)
 
     model_config = SettingsConfigDict(
         env_prefix="EQUITY_",

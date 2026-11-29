@@ -27,7 +27,7 @@ from equity_lake.core.schemas import (
     EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
     EVIDENCE_KIND_SOURCE_ISSUED,
 )
-from equity_lake.sources.base import MarketDataFetcher, _empty_frame
+from equity_lake.sources.base import MarketDataFetcher, _empty_frame, declared_instrument_scope
 
 logger = structlog.get_logger()
 
@@ -58,12 +58,18 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
         year: int | None = None,
         retry_attempts: int = 3,
         retry_delay: float = 1.0,
+        market: str = "us_equity",
+        mic: str = "",
     ):
         super().__init__(retry_attempts, retry_delay)
         self.api_key = api_key or os.getenv("FINNHUB_API_KEY")
         if not self.api_key:
             raise ValueError("FINNHUB_API_KEY not set")
         self.tickers = tickers or []
+        # The vendor states a symbol, never a venue. As with SEC filings the scope
+        # is the caller's assertion; an unasserted MIC stays empty rather than being
+        # guessed from a ticker spelling (identity missing at the silver gate).
+        self.instrument_market, self.instrument_mic = declared_instrument_scope(market, mic)
         self.year = year or datetime.now(UTC).year
         logger.info("Initialized EarningsTranscriptFetcher", ticker_count=len(self.tickers), year=self.year)
 
@@ -153,6 +159,14 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
                 results.append(
                     {
                         "article_id": article_id,
+                        # Declared identity (see __init__); ``document_id`` is the
+                        # vendor event id and ``section`` is empty because a
+                        # transcript publishes no sections.
+                        "market": self.instrument_market,
+                        "mic": self.instrument_mic,
+                        "symbol": ticker,
+                        "document_id": transcript_id,
+                        "section": "",
                         "source_type": "transcript",
                         "source_name": "finnhub",
                         "source_url": f"https://finnhub.io/transcript/{transcript_id}",

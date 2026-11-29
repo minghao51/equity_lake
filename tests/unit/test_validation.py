@@ -74,7 +74,17 @@ def test_validation_reexports_match_schemas_modules() -> None:
 
     assert ReExportedDataProfiler is profiling.DataProfiler
     assert ArticleDataSchema is schemas.ArticleDataSchema
-    assert set(schemas.SCHEMA_REGISTRY) == {"price", "macro", "news", "social", "article", "corporate_action", "corporate_action_coverage"}
+    assert set(schemas.SCHEMA_REGISTRY) == {
+        "price",
+        "macro",
+        "news",
+        "social",
+        "article",
+        "corporate_action",
+        "corporate_action_coverage",
+        "text_documents",
+        "text_features",
+    }
 
 
 # ---------------------------------------------------------------------------

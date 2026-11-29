@@ -87,6 +87,17 @@ SILVER_SEC_EXTRACTIONS_DIR = SILVER_DIR / "sec_extractions"
 SILVER_ANALYST_RATINGS_DIR = SILVER_DIR / "analyst_ratings"
 SILVER_SEC_FINANCIALS_DIR = SILVER_DIR / "sec_financials"
 SILVER_CORPORATE_ACTIONS_DIR = SILVER_DIR / "corporate_actions"
+# Admission record for clocked source text (plan 20261128-01, stage A1): identity,
+# clock, digest and counts. Bodies stay in bronze; nothing downstream reads one.
+SILVER_TEXT_DOCUMENTS_DIR = SILVER_DIR / "text_documents"
+#: Lake-relative route of :data:`SILVER_TEXT_DOCUMENTS_DIR` for writers/readers.
+TEXT_DOCUMENTS_TABLE = "02_silver/text_documents"
+# Deterministic text counts (plan 20261128-01, stage A2): per-section numeric values
+# keyed by the admitted content digest and ``feature_version``. Values only — no body,
+# no model output — so a body cannot reach a reader from here.
+SILVER_TEXT_FEATURES_DIR = SILVER_DIR / "text_features"
+#: Lake-relative route of :data:`SILVER_TEXT_FEATURES_DIR` for writers/readers.
+TEXT_FEATURES_TABLE = "02_silver/text_features"
 
 # ---------------------------------------------------------------------------
 # Gold layer (03_gold/) — feature engineering output
@@ -411,6 +422,10 @@ __all__ = [
     "SILVER_SEC_EXTRACTIONS_DIR",
     "SILVER_SEC_FINANCIALS_DIR",
     "SILVER_SOCIAL_SENTIMENT_DIR",
+    "SILVER_TEXT_DOCUMENTS_DIR",
+    "SILVER_TEXT_FEATURES_DIR",
+    "TEXT_DOCUMENTS_TABLE",
+    "TEXT_FEATURES_TABLE",
     "US_EQUITY_DIR",
     "US_NEWS_DIR",
     "US_SOCIAL_SENTIMENT_DIR",
