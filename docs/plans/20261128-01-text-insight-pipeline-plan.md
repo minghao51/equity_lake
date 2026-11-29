@@ -229,3 +229,31 @@ A0 (0.5d) → A1 (1.5d, needs G1) → A2 (1d) → A3 (1d) → A4 (1d) → *stop 
 G2) → C1 (1d) → D1 (0.5d, needs G3). Stages A0/A2/A3 need no owner input and no network; A1 is the
 first point that needs a real source, and it is the first point where the audit can falsify the
 plan.
+
+## 8. Execution log
+
+**A0 (2026-11-29).** Both unreachable enrichments removed; `evidence_kind` added to the article
+contract and carried into silver, where a row without it stays null rather than defaulting to
+`source_issued`. The flag↔node drift guard catches both directions and reads positional dicts.
+Review blocked twice — the silver contract was dropping the very column the gate needs, and the
+guard only understood keyword arguments — both fixed before merge.
+
+**A1 (2026-11-30).** `02_silver/text_documents` admitted real text for the first time: SEC now
+reads `acceptanceDateTime` (10:01:26Z, 13:05:15Z on the sample) instead of inventing midnight, so
+five AAPL sections were admitted and none refused into `data/lake_real/`. The R1 auditor over 228
+decision sessions returns `RESULT: clean`, exit 0, session-mapping and future-safety invariants
+passing. Review: PASS, no blocking findings.
+
+**A2/A3 (2026-11-30).** Eleven deterministic columns under `feature_version="text-v1"`, keyed by
+digest; gold carries the most recent document observable at or before the decision date. Review
+blocked on a real defect — tied observable sessions let row order decide which document was
+carried while the visible count included all of them, and section rows were treated as separate
+as-of documents — so the join now collapses to a document aggregate with an order-independent
+tie-break. The section-share denominator was also rebuilt from distinct sections.
+
+**A4 (2026-11-30).** `equity ml ablate --with-text`, one splitter, the rule fixed in code and
+written into the card, refusing to compare identical arms.
+
+**Not yet done:** a real ablation on real text. The evidence so far is admission plus plumbing; no
+lift claim exists and none should be implied. The remaining steps are the A2/A3 backfill over the
+real lake and one `equity ml ablate --with-text` run.
