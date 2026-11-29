@@ -15,6 +15,7 @@ architecture pages and guides.
 
 - [Owner decision sheet](plans/20261127-02-owner-decisions.md): proposed ADRs and run gates for the remaining operating work.
 - [Operational and research specification](plans/20261127-03-operational-and-research-specification.md): sequenced tasks, acceptance evidence and approval gates. Live notifications are on the backlog.
+- [Text-derived insight plan](plans/20261128-01-text-insight-pipeline-plan.md): the proposed chain from filings to a validated predictor, with its two owner gates and stop rules. Nothing implemented.
 - [Unstructured predictor feasibility](research/20261127-01-unstructured-predictor-feasibility.md): a separate research proposal, not a change to R02-D2.
 
 The [2026-11-27 handoff](handoffs/20261127-01-residual-implementation-handoff.md) supersedes the publication status below: H00 is live and its rollback path was exercised.

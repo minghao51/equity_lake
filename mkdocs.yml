@@ -75,6 +75,7 @@ nav:
       - Residual Implementation Handoff (2026-11-27): handoffs/20261127-01-residual-implementation-handoff.md
       - Owner Decisions (Proposed): plans/20261127-02-owner-decisions.md
       - Operational and Research Specification: plans/20261127-03-operational-and-research-specification.md
+      - Text-Derived Insight Plan: plans/20261128-01-text-insight-pipeline-plan.md
       - Unstructured Predictor Feasibility: research/20261127-01-unstructured-predictor-feasibility.md
       - Research Protocols (R00) and R01 Measured Controls: developer/architecture/research-protocols.md
       - R01 Preregistration (frozen before the run): research/20261123-01-r01-preregistration.md
