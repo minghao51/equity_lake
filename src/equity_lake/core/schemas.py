@@ -221,6 +221,16 @@ MACRO_INDICATOR_CONFIG = {
     "policy_uncertainty": {"source": "fred", "series": "USEPUINDXD"},
 }
 
+#: Publication-clock evidence recorded on every bronze article row. A vendor
+#: timestamp that carries a time-of-day is ``source_issued``; a clock the fetcher
+#: had to resolve to midnight (date-only vendor value, or a fallback date the
+#: fetcher supplied because the vendor omitted the time) is
+#: ``publication_date_only`` and is never proof of an intraday availability clock
+#: (ADR-0015 decision 4). Null means the source does not state a clock at all.
+EVIDENCE_KIND_SOURCE_ISSUED = "source_issued"
+EVIDENCE_KIND_PUBLICATION_DATE_ONLY = "publication_date_only"
+BRONZE_EVIDENCE_KINDS = (EVIDENCE_KIND_SOURCE_ISSUED, EVIDENCE_KIND_PUBLICATION_DATE_ONLY)
+
 BRONZE_ARTICLE_COLUMNS = [
     "article_id",
     "source_type",
@@ -233,6 +243,7 @@ BRONZE_ARTICLE_COLUMNS = [
     "fetched_at",
     "source_metadata",
     "date",
+    "evidence_kind",
 ]
 
 SILVER_ARTICLE_COLUMNS = [
@@ -251,6 +262,9 @@ SILVER_ARTICLE_COLUMNS = [
     "market_relevance",
     "key_entities",
     "source_metadata",
+    # Carried through from bronze so a silver consumer can still refuse a
+    # date-only clock; dropping it here would launder midnight into a timestamp.
+    "evidence_kind",
 ]
 
 ANALYST_RATING_COLUMNS = [
@@ -319,12 +333,15 @@ __all__ = [
     "ACTION_COVERAGE_SNAPSHOT_NAME_PREFIX",
     "ANALYST_RATING_COLUMNS",
     "BRONZE_ARTICLE_COLUMNS",
+    "BRONZE_EVIDENCE_KINDS",
     "CORPORATE_ACTION_COLUMNS",
     "CORPORATE_ACTION_COVERAGE_COLUMNS",
     "CORPORATE_ACTION_COVERAGE_SCHEMA",
     "CORPORATE_ACTION_REQUIRED_COLUMNS",
     "CORPORATE_ACTION_SCHEMA",
     "CORPORATE_ACTION_TYPES",
+    "EVIDENCE_KIND_PUBLICATION_DATE_ONLY",
+    "EVIDENCE_KIND_SOURCE_ISSUED",
     "SYNTHETIC_COVERAGE_SOURCE",
     "FEATURE_SCHEMA_VERSION",
     "FORECAST_PROVENANCE_COLUMNS",

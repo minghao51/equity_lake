@@ -1,7 +1,7 @@
 """Tests for bronze-to-silver transform."""
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -10,7 +10,9 @@ from unittest.mock import patch
 import polars as pl
 import pytest
 
+from equity_lake.core.schemas import SILVER_ARTICLE_COLUMNS
 from equity_lake.ingestion.bronze_silver import MARKET_WIDE_INSTRUMENT, _get_processed_ids, _write_silver_generic
+from equity_lake.ingestion.llm_processor import ArticleExtraction, DeepSeekBatchProcessor, SentimentResult
 from equity_lake.ingestion.replay import PaidWorkBudget, ReplayBatchResult, ReplayItem, ReplayScope
 
 
@@ -213,3 +215,75 @@ class TestProcessBronzeToSilver:
             assert captured == [("art-2", "art-3")]
             assert durable_ids == {"art-1", "art-2", "art-3"}
             assert result is True
+
+
+class TestEvidenceKindSurvivesSilver:
+    """A0-2/B1: the publication-clock evidence reaches silver unchanged.
+
+    The LLM silver row builder is the seam that reshapes bronze articles into
+    ``02_silver/processed_articles``; dropping ``evidence_kind`` there would
+    launder a date-only clock into an apparent timestamp downstream.
+    """
+
+    @staticmethod
+    def _bronze(evidence_kind: str | None, article_id: str) -> dict[str, Any]:
+        return {
+            "article_id": article_id,
+            "source_type": "transcript",
+            "source_name": "finnhub",
+            "title": f"{article_id} title",
+            "body": "body",
+            "published_at": datetime(2024, 1, 25),
+            "date": date(2024, 1, 25),
+            "source_metadata": "{}",
+            "evidence_kind": evidence_kind,
+        }
+
+    @staticmethod
+    def _extraction(article_id: str) -> ArticleExtraction:
+        return ArticleExtraction(
+            id=article_id,
+            mentioned_tickers=["AAPL"],
+            sentiment=SentimentResult(score=0.5, label="bullish", confidence=0.9),
+            event_type="earnings",
+            key_entities=["Tim Cook"],
+            summary=f"{article_id} summary",
+            impact_horizon="short",
+            market_relevance=0.7,
+        )
+
+    def _silver(self, kinds: dict[str, str | None]) -> pl.DataFrame:
+        bronze_df = pl.DataFrame([self._bronze(kind, article_id) for article_id, kind in kinds.items()])
+        processor = DeepSeekBatchProcessor.__new__(DeepSeekBatchProcessor)
+        return processor._to_silver_df([self._extraction(article_id) for article_id in kinds], bronze_df)
+
+    def test_both_kinds_survive_to_silver(self) -> None:
+        silver = self._silver({"a-issued": "source_issued", "b-date-only": "publication_date_only"})
+
+        by_article = {row["article_id"]: row["evidence_kind"] for row in silver.to_dicts()}
+        assert by_article == {"a-issued": "source_issued", "b-date-only": "publication_date_only"}
+
+    def test_missing_evidence_kind_stays_null_and_is_not_upgraded(self) -> None:
+        silver = self._silver({"a-unknown": None})
+
+        # Explicitly left unset: null means "the source states no clock". A
+        # default of ``source_issued`` would silently upgrade a date-only row.
+        assert silver["evidence_kind"].to_list() == [None]
+
+    def test_silver_contract_lists_evidence_kind(self) -> None:
+        silver = self._silver({"a-issued": "source_issued"})
+
+        assert "evidence_kind" in SILVER_ARTICLE_COLUMNS
+        assert set(silver.columns).issubset(set(SILVER_ARTICLE_COLUMNS))
+        assert silver["evidence_kind"].to_list() == ["source_issued"]
+
+    def test_silver_write_accepts_both_kinds_and_refuses_junk(self) -> None:
+        silver = self._silver({"a-issued": "source_issued", "b-date-only": "publication_date_only"})
+        with patch("equity_lake.ingestion.bronze_silver.merge_delta", return_value=True) as mock_merge:
+            assert _write_silver_generic(silver, "02_silver/processed_articles", ["article_id", "ticker"]) is True
+        mock_merge.assert_called_once()
+
+        junk = self._silver({"c-junk": "invented_timestamp"})
+        with patch("equity_lake.ingestion.bronze_silver.merge_delta", return_value=True) as mock_merge:
+            assert _write_silver_generic(junk, "02_silver/processed_articles", ["article_id", "ticker"]) is False
+        mock_merge.assert_not_called()

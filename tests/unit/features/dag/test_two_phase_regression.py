@@ -56,16 +56,12 @@ def test_unproven_enrichments_remain_null_through_public_pipeline(technical_fram
         duckdb_conn=conn,
         start_date=date(2024, 1, 1),
         end_date=date(2024, 5, 3),
-        enable_news_sentiment=True,
-        enable_social_sentiment=True,
         enable_enriched_sentiment=True,
         enable_analyst_ratings=True,
         enable_sec_features=True,
     )
 
     for flag in (
-        "news_available",
-        "social_available",
         "enriched_available",
         "analyst_available",
         "sec_available",
@@ -74,15 +70,10 @@ def test_unproven_enrichments_remain_null_through_public_pipeline(technical_fram
         assert result[flag].unique().to_list() == [0]
 
     for predictor in (
-        "avg_daily_sentiment",
-        "news_count",
-        "social_mention_count",
         "enriched_article_count",
         "analyst_consensus_score",
         "sec_risk_sentiment",
         "vix",
-        "sentiment_x_log_volume",
-        "social_sentiment_x_log_volume",
     ):
         assert result[predictor].null_count() == result.height, predictor
 
@@ -99,8 +90,8 @@ def test_disabled_enrichment_adds_no_optional_columns(technical_frame: pl.DataFr
         enable_macro=False,
     )
 
-    assert "news_count" not in result.columns
-    assert "social_mention_count" not in result.columns
+    assert "enriched_article_count" not in result.columns
+    assert "analyst_consensus_score" not in result.columns
 
 
 def test_datetime_feature_keys_normalize_to_date(technical_frame: pl.DataFrame, conn: duckdb.DuckDBPyConnection) -> None:
@@ -113,10 +104,10 @@ def test_datetime_feature_keys_normalize_to_date(technical_frame: pl.DataFrame, 
         duckdb_conn=conn,
         start_date=start_date,
         end_date=end_date,
-        enable_news_sentiment=True,
+        enable_sec_features=True,
         enable_macro=False,
     )
 
     assert result.schema["date"] == pl.Date
-    assert result["news_available"].unique().to_list() == [0]
-    assert result["news_count"].null_count() == result.height
+    assert result["sec_available"].unique().to_list() == [0]
+    assert result["sec_risk_sentiment"].null_count() == result.height

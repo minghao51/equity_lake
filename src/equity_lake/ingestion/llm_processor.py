@@ -165,6 +165,11 @@ class DeepSeekBatchProcessor(BaseLLMBatchProcessor[BatchExtraction, ArticleExtra
                         "market_relevance": ext.market_relevance,
                         "key_entities": json.dumps(ext.key_entities),
                         "source_metadata": bronze_row.get("source_metadata"),
+                        # Carried through, never defaulted: a missing bronze value
+                        # stays null ("the source states no clock"). Inventing
+                        # ``source_issued`` here would silently upgrade a
+                        # date-only clock, which ADR-0015 forbids.
+                        "evidence_kind": bronze_row.get("evidence_kind"),
                     }
                 )
 

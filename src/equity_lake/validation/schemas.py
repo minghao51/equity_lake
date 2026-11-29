@@ -14,7 +14,7 @@ from equity_lake.core.availability import (  # pyright: ignore[reportMissingImpo
 )
 from equity_lake.core.instruments import InstrumentIdentityError, normalize_identity_frame
 from equity_lake.core.polars_utils import ensure_polars
-from equity_lake.core.schemas import CORPORATE_ACTION_TYPES
+from equity_lake.core.schemas import BRONZE_EVIDENCE_KINDS, CORPORATE_ACTION_TYPES
 
 pb: Any
 try:
@@ -148,6 +148,13 @@ class ArticleDataSchema(PointblankSchema):
             v = v.col_vals_expr(expr=pl.col("confidence").is_null() | pl.col("confidence").is_between(0, 1))
         if "market_relevance" in df.columns:
             v = v.col_vals_expr(expr=pl.col("market_relevance").is_null() | pl.col("market_relevance").is_between(0, 1))
+        if "evidence_kind" in df.columns:
+            # A0-2: the recorded publication-clock evidence is closed to two
+            # values. Null means the source states no clock at all.
+            v = v.col_vals_expr(
+                expr=pl.col("evidence_kind").is_null() | pl.col("evidence_kind").is_in(BRONZE_EVIDENCE_KINDS),
+                brief="evidence_kind must be source_issued or publication_date_only",
+            )
         return v
 
 

@@ -11,7 +11,8 @@ stages contain no model, no vendor text and no network.
 
 ## 1. What recon established
 
-These are facts about the current tree, not intentions. They change the plan.
+These are facts about the current tree, not intentions. They change the plan. Items 7 and 8
+were added after stage A0 was implemented and confirmed item 4's diagnosis in code.
 
 1. **Text already lands in bronze, and stops there.** `SECFilingFetcher`
    (`sources/sec_fulltext.py:61`) extracts Item 1A/7 sections (≤8000 chars, one row per section);
@@ -38,7 +39,12 @@ These are facts about the current tree, not intentions. They change the plan.
    for price markets (`core/market_contracts.py:44`, `core/source_clock.py:125`). The only fetch
    gate is `SEC_USER_AGENT` (`sources/sec_fulltext.py:73-81`). Redistribution is doc policy, not
    code.
-7. **The mechanics I would reuse are all present.** DAG node form and opt-in passthrough
+7. **SEC cannot produce a source-issued clock today.** `sec_fulltext.py:227` builds `published_at`
+   from `filingDate` at midnight and never reads `acceptanceDateTime`, so SEC rows now record
+   `publication_date_only` — and the R1 audit would refuse them as evidence. A1 therefore needs one
+   small source fix (read the acceptance timestamp) before its admission gate can pass; that is
+   cheap and is the honest reason A1 is a real stage rather than a formality.
+8. **The mechanics I would reuse are all present.** DAG node form and opt-in passthrough
    (`enrichments_04.py:110-124`, flags injected at `features/pipeline.py:185-199`); column
    validators `@check_output` (`raw_01.py:22-27`); catalog entry shapes and
    `uv run equity catalog-generate`; ablation with shared purged/embargoed folds and pooled OOS

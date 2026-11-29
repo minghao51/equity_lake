@@ -22,7 +22,11 @@ import polars as pl
 import structlog
 
 from equity_lake.core.polars_utils import ensure_columns
-from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS
+from equity_lake.core.schemas import (
+    BRONZE_ARTICLE_COLUMNS,
+    EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+    EVIDENCE_KIND_SOURCE_ISSUED,
+)
 from equity_lake.sources.base import MarketDataFetcher, _empty_frame
 
 logger = structlog.get_logger()
@@ -113,7 +117,11 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
 
                 title = transcript.get("title", f"{ticker} Earnings Call")
                 time_str = transcript.get("time", "")
-                published = _parse_time(time_str, fallback=trading_date)
+                # The vendor timestamp is the only publication clock evidence; a
+                # date-only or missing value resolves to midnight and is recorded
+                # as such so no downstream stage reads it as a real timestamp
+                # (ADR-0015 decision 4, R1 audit).
+                published, evidence_kind = _parse_time(time_str, fallback=trading_date)
 
                 sections = transcript.get("transcript", [])
                 if isinstance(sections, list):
@@ -155,6 +163,7 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
                         "fetched_at": now,
                         "source_metadata": json.dumps(metadata),
                         "date": published.date(),
+                        "evidence_kind": evidence_kind,
                     }
                 )
 
@@ -164,19 +173,30 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
         return self._retry_on_failure(_fetch)  # type: ignore[no-any-return]
 
 
-def _parse_time(ts: Any, fallback: date) -> datetime:
+def _parse_time(ts: Any, fallback: date) -> tuple[datetime, str]:
+    """Resolve the publication clock and record how much of it the vendor supplied.
+
+    A vendor value carrying a time-of-day is ``source_issued``. A date-only
+    value, or the caller's fallback date when the vendor omits the time, is
+    resolved to midnight and recorded as ``publication_date_only``: it proves a
+    publication date, never an intraday availability time (ADR-0015).
+    """
     if isinstance(ts, int):
         try:
-            return datetime.fromtimestamp(ts, tz=UTC).replace(tzinfo=None)
+            return datetime.fromtimestamp(ts, tz=UTC).replace(tzinfo=None), EVIDENCE_KIND_SOURCE_ISSUED
         except (ValueError, OSError):
             pass
     if isinstance(ts, str):
-        for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"):
+        for fmt, kind in (
+            ("%Y-%m-%dT%H:%M:%SZ", EVIDENCE_KIND_SOURCE_ISSUED),
+            ("%Y-%m-%dT%H:%M:%S%z", EVIDENCE_KIND_SOURCE_ISSUED),
+            ("%Y-%m-%d", EVIDENCE_KIND_PUBLICATION_DATE_ONLY),
+        ):
             try:
-                return datetime.strptime(ts, fmt)
+                return datetime.strptime(ts, fmt), kind
             except (ValueError, TypeError):
                 continue
-    return datetime.combine(fallback, datetime.min.time())
+    return datetime.combine(fallback, datetime.min.time()), EVIDENCE_KIND_PUBLICATION_DATE_ONLY
 
 
 __all__ = ["EarningsTranscriptFetcher"]

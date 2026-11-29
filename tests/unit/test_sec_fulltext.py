@@ -7,12 +7,12 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS
+from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS, EVIDENCE_KIND_PUBLICATION_DATE_ONLY
 from equity_lake.sources.sec_fulltext import SECFilingFetcher
 
 
 @pytest.fixture(autouse=True)
-def _set_sec_user_agent(monkeypatch):
+def _set_sec_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SEC_USER_AGENT", "TestCompany test@example.com")
 
 
@@ -47,24 +47,24 @@ was driven primarily by higher Services revenue and strong iPhone demand.</p>
 
 
 class TestSECFilingFetcherInit:
-    def test_init_with_defaults(self):
+    def test_init_with_defaults(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"])
         assert fetcher.tickers == ["AAPL"]
         assert fetcher.market == "sec_filings_fulltext"
         assert fetcher.lookback_days > 0
 
-    def test_init_with_custom_agent(self):
+    def test_init_with_custom_agent(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"], user_agent="Test Agent test@test.com")
         assert fetcher.user_agent == "Test Agent test@test.com"
 
 
 class TestSECFilingFetch:
-    def test_fetch_returns_empty_when_no_tickers(self):
+    def test_fetch_returns_empty_when_no_tickers(self) -> None:
         fetcher = SECFilingFetcher(tickers=[])
         df = fetcher.fetch(date(2024, 1, 15))
         assert df.is_empty()
 
-    def test_fetch_returns_bronze_schema(self):
+    def test_fetch_returns_bronze_schema(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"])
         fetcher._ticker_cik_cache = {"AAPL": 320193}
 
@@ -93,7 +93,7 @@ class TestSECFilingFetch:
         assert set(BRONZE_ARTICLE_COLUMNS).issubset(set(df.columns))
         assert df.row(0, named=True)["source_type"] == "sec_filing"
 
-    def test_fetch_handles_ticker_error(self):
+    def test_fetch_handles_ticker_error(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL", "MSFT"])
         fetcher._ticker_cik_cache = {"AAPL": 320193, "MSFT": 789019}
 
@@ -106,7 +106,7 @@ class TestSECFilingFetch:
         mock_get.assert_not_called()
         assert df.is_empty()
 
-    def test_extract_sections_finds_risk_factors_and_mda(self):
+    def test_extract_sections_finds_risk_factors_and_mda(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"])
         sections = fetcher._extract_sections(MOCK_FILING_HTML)
 
@@ -117,13 +117,13 @@ class TestSECFilingFetch:
         risk_text = next(body for name, body in sections if name == "risk_factors")
         assert "supply chain" in risk_text.lower()
 
-    def test_extract_sections_returns_empty_for_no_match(self):
+    def test_extract_sections_returns_empty_for_no_match(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"])
         html = "<html><body><p>Random content without item headers.</p></body></html>"
         sections = fetcher._extract_sections(html)
         assert sections == []
 
-    def test_source_metadata_contains_filing_info(self):
+    def test_source_metadata_contains_filing_info(self) -> None:
         fetcher = SECFilingFetcher(tickers=["AAPL"])
 
         ticker_resp = httpx.Response(
@@ -153,7 +153,7 @@ class TestSECFilingFetch:
             assert "accession" in metadata
             assert metadata["ticker"] == "AAPL"
 
-    def test_fetch_filters_non_target_forms(self):
+    def test_fetch_filters_non_target_forms(self) -> None:
         payload = {
             "filings": {
                 "recent": {
@@ -178,3 +178,29 @@ class TestSECFilingFetch:
             filings = fetcher._get_recent_filings(320193, date(2024, 1, 1), date(2024, 6, 1))
 
         assert len(filings) == 0
+
+
+def test_filing_rows_record_a_date_only_clock() -> None:
+    """A0-2: EDGAR's filing date gives date-only evidence, and it is recorded as such.
+
+    ``published_at`` is the filing date at midnight because this fetch never
+    reads an acceptance datetime; the row must not claim a source timestamp.
+    """
+    fetcher = SECFilingFetcher(tickers=["AAPL"])
+    fetcher._ticker_cik_cache = {"AAPL": 320193}
+
+    filing = {"filing_date": date(2024, 1, 15), "form_type": "10-K", "accession": "0000320193-24-000001", "primary_doc": "aapl.htm"}
+    doc_resp = httpx.Response(
+        200,
+        text=MOCK_FILING_HTML,
+        request=httpx.Request("GET", "https://www.sec.gov/Archives/edgar/data/320193/000032019324000001/aapl.htm"),
+    )
+
+    with patch("httpx.Client.get", return_value=doc_resp):
+        rows = fetcher._download_and_extract("AAPL", 320193, filing)
+
+    assert rows
+    for row in rows:
+        assert row["evidence_kind"] == EVIDENCE_KIND_PUBLICATION_DATE_ONLY
+        assert row["published_at"].hour == 0
+        assert row["published_at"].date() == date(2024, 1, 15)

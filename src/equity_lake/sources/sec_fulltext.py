@@ -24,7 +24,10 @@ import polars as pl
 import structlog
 
 from equity_lake.core.polars_utils import ensure_columns
-from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS
+from equity_lake.core.schemas import (
+    BRONZE_ARTICLE_COLUMNS,
+    EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+)
 from equity_lake.sources.base import MarketDataFetcher, _empty_frame
 
 logger = structlog.get_logger()
@@ -225,6 +228,12 @@ class SECFilingFetcher(MarketDataFetcher):
                         "fetched_at": now,
                         "source_metadata": json.dumps(metadata),
                         "date": filing_date,
+                        # The filing index supplies a date only: this fetch never
+                        # reads EDGAR's acceptance datetime, so midnight here is
+                        # date-only evidence, not a source timestamp (ADR-0015
+                        # decision 4; R1 audit rejects this value as proof of
+                        # first public availability).
+                        "evidence_kind": EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
                     }
                 )
             return results

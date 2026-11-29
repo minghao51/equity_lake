@@ -150,8 +150,6 @@ Enrichments are opt-in on `FeatureEngineer.generate_features` (and on
 
 | Toggle | Default | Joins from | Adds |
 |---|---|---|---|
-| `include_sentiment` | `False` | `02_silver/news_sentiment` | News context covers seven calendar days and is available only with at least three distinct scored article URLs and trusted source clocks; `news_coverage_7d` and `news_available` expose coverage. |
-| `include_social_sentiment` | `False` | `02_silver/social_sentiment` | Separate seven-calendar-day social context (not news articles), with source-specific availability and coverage flags. |
 | `include_enriched_sentiment` | `False` | `02_silver/processed_articles` | Legacy LLM article features remain unavailable until canonical identity and trusted publication clocks are present; null values carry `enriched_available = 0`. |
 | `include_analyst_ratings` | `False` | `02_silver/analyst_ratings` | Analyst fields remain unavailable until canonical identity and trusted publication vintages are present; null values carry `analyst_available = 0`. |
 | `include_sec_features` | `False` | `02_silver/sec_extractions` | Identity-scoped SEC state may carry for at most 95 calendar days when its trusted source-availability clock and filing date are known. |
@@ -182,8 +180,13 @@ When run through `equity pipeline`, the toggles are selected automatically:
 `include_enriched_sentiment` and `include_sec_features` are enabled only if the
 corresponding bronze→silver processing stages succeeded in the same run, and
 `include_analyst_ratings` is enabled when `us_analyst_ratings` is among the
-run's markets. (`include_sentiment` and `include_social_sentiment` are not
-enabled by the pipeline driver; `include_macro` rides on its default.)
+run's markets. (`include_macro` rides on its default.)
+
+The former `include_sentiment` and `include_social_sentiment` toggles were
+removed: their merges required composite identity plus `source_available_at`,
+which the silver news/social contracts never carried, so they could only return
+an empty-column frame. Their vendor columns (`avg_daily_sentiment`,
+`news_available`, `social_*`) are no longer emitted.
 
 ## Running features and recovering history
 

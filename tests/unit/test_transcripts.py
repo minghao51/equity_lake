@@ -3,14 +3,19 @@
 from datetime import date
 from unittest.mock import patch
 
+import polars as pl
 import pytest
 
-from equity_lake.core.schemas import BRONZE_ARTICLE_COLUMNS
+from equity_lake.core.schemas import (
+    BRONZE_ARTICLE_COLUMNS,
+    EVIDENCE_KIND_PUBLICATION_DATE_ONLY,
+    EVIDENCE_KIND_SOURCE_ISSUED,
+)
 from equity_lake.sources.transcripts import EarningsTranscriptFetcher
 
 
 @pytest.fixture
-def mock_transcript_data():
+def mock_transcript_data() -> list[dict[str, object]]:
     return [
         {
             "id": 12345,
@@ -28,11 +33,11 @@ def mock_transcript_data():
 
 
 class TestEarningsTranscriptFetcherInit:
-    def test_requires_api_key(self):
+    def test_requires_api_key(self) -> None:
         with patch.dict("os.environ", {}, clear=True), pytest.raises(ValueError, match="FINNHUB_API_KEY"):
             EarningsTranscriptFetcher()
 
-    def test_init_with_explicit_key(self):
+    def test_init_with_explicit_key(self) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
         assert fetcher.api_key == "test-key"
         assert fetcher.tickers == ["AAPL"]
@@ -41,12 +46,12 @@ class TestEarningsTranscriptFetcherInit:
 
 
 class TestEarningsTranscriptFetch:
-    def test_fetch_returns_empty_when_no_tickers(self):
+    def test_fetch_returns_empty_when_no_tickers(self) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=[])
         df = fetcher.fetch(date(2024, 1, 15))
         assert df.is_empty()
 
-    def test_fetch_returns_bronze_schema(self, mock_transcript_data):
+    def test_fetch_returns_bronze_schema(self, mock_transcript_data: list[dict[str, object]]) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
 
         with patch.object(
@@ -74,7 +79,7 @@ class TestEarningsTranscriptFetch:
         assert set(BRONZE_ARTICLE_COLUMNS).issubset(set(df.columns))
         assert df.row(0, named=True)["source_type"] == "transcript"
 
-    def test_fetch_concats_transcript_sections(self, mock_transcript_data):
+    def test_fetch_concats_transcript_sections(self, mock_transcript_data: list[dict[str, object]]) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
 
         import httpx
@@ -94,7 +99,7 @@ class TestEarningsTranscriptFetch:
         assert "Welcome to our Q1 results" in row["body"]
         assert row["title"] == "Apple Inc (AAPL) Q1 2024 Earnings Call"
 
-    def test_fetch_handles_403_forbidden(self):
+    def test_fetch_handles_403_forbidden(self) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
 
         import httpx
@@ -109,7 +114,7 @@ class TestEarningsTranscriptFetch:
 
         assert df.is_empty()
 
-    def test_fetch_handles_empty_response(self):
+    def test_fetch_handles_empty_response(self) -> None:
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
 
         import httpx
@@ -125,7 +130,7 @@ class TestEarningsTranscriptFetch:
 
         assert df.is_empty()
 
-    def test_source_metadata_contains_quarter_and_year(self, mock_transcript_data):
+    def test_source_metadata_contains_quarter_and_year(self, mock_transcript_data: list[dict[str, object]]) -> None:
         import json
 
         fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
@@ -146,3 +151,58 @@ class TestEarningsTranscriptFetch:
         assert metadata["quarter"] == 1
         assert metadata["fiscal_year"] == 2024
         assert metadata["ticker"] == "AAPL"
+
+
+def _transcript_row(time_value: object) -> dict[str, object]:
+    return {
+        "id": 12345,
+        "title": "Apple Inc (AAPL) Q1 2024 Earnings Call",
+        "time": time_value,
+        "year": 2024,
+        "quarter": 1,
+        "transcript": [{"speaker": "Tim Cook", "text": "Welcome to our Q1 results."}],
+    }
+
+
+def _fetch_with_time(time_value: object, trading_date: date = date(2024, 1, 15)) -> pl.DataFrame:
+    import httpx
+
+    # Annotated so httpx skips charset detection (it would need chardet).
+    mock_resp = httpx.Response(
+        200,
+        json=[_transcript_row(time_value)],
+        headers={"content-type": "application/json"},
+        request=httpx.Request("GET", "https://finnhub.io/api/v1/stock/earnings-call-transcripts"),
+    )
+    fetcher = EarningsTranscriptFetcher(api_key="test-key", tickers=["AAPL"], year=2024)
+    with patch("httpx.Client.get", return_value=mock_resp):
+        return fetcher.fetch(trading_date)
+
+
+class TestTranscriptEvidenceKind:
+    """A0-2: a midnight clock is recorded as date-only, never as a source timestamp."""
+
+    def test_vendor_timestamp_is_source_issued(self) -> None:
+        # 2024-01-25T14:30:00Z — a vendor timestamp carrying a real time-of-day.
+        df = _fetch_with_time(1706193000)
+        row = df.row(0, named=True)
+        assert row["evidence_kind"] == EVIDENCE_KIND_SOURCE_ISSUED
+        assert (row["published_at"].hour, row["published_at"].minute) == (14, 30)
+
+    def test_iso_timestamp_with_time_is_source_issued(self) -> None:
+        df = _fetch_with_time("2024-01-25T14:30:00Z")
+        assert df.row(0, named=True)["evidence_kind"] == EVIDENCE_KIND_SOURCE_ISSUED
+
+    def test_date_only_vendor_value_is_publication_date_only(self) -> None:
+        df = _fetch_with_time("2024-01-25")
+        row = df.row(0, named=True)
+        assert row["evidence_kind"] == EVIDENCE_KIND_PUBLICATION_DATE_ONLY
+        assert row["published_at"].hour == 0
+        assert row["published_at"].date() == date(2024, 1, 25)
+
+    def test_missing_vendor_time_falls_back_and_is_publication_date_only(self) -> None:
+        df = _fetch_with_time("")
+        row = df.row(0, named=True)
+        assert row["evidence_kind"] == EVIDENCE_KIND_PUBLICATION_DATE_ONLY
+        assert row["published_at"].date() == date(2024, 1, 15)
+        assert row["published_at"].hour == 0

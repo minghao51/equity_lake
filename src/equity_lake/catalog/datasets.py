@@ -105,6 +105,7 @@ _DTYPE_MAP: dict[str, str] = {
     "source_name": "string",
     "source_url": "string",
     "source_metadata": "string",
+    "evidence_kind": "string",
     "headline": "string",
     "title": "string",
     "body": "string",
@@ -257,7 +258,9 @@ BRONZE_DATASETS: list[DatasetEntry] = [
         layer="bronze",
         path=_rel_path(BRONZE_RAW_ARTICLES_DIR),
         description=f"Unstructured articles ({_list_to_str(BRONZE_ARTICLE_COLUMNS)}). "
-        "RSS feeds, Reddit posts, StockTwits messages — raw text before LLM processing.",
+        "RSS feeds, Reddit posts, StockTwits messages — raw text before LLM processing. "
+        "evidence_kind is the publication-clock evidence: source_issued (vendor timestamp with a "
+        "time-of-day) or publication_date_only (midnight/date-only fallback, never an intraday clock).",
         format="delta",
         columns=_columns_from_list(BRONZE_ARTICLE_COLUMNS),
     ),
@@ -301,7 +304,9 @@ SILVER_DATASETS: list[DatasetEntry] = [
         path=_rel_path(SILVER_PROCESSED_ARTICLES_DIR),
         description=f"LLM-enriched article-ticker pairs ({_list_to_str(SILVER_ARTICLE_COLUMNS)}). "
         "DeepSeek-processed articles with ticker attribution, sentiment, event type, "
-        "impact horizon, and market relevance scores.",
+        "impact horizon, and market relevance scores. "
+        "evidence_kind is carried through from bronze: source_issued vs publication_date_only "
+        "(a midnight published_at under the latter is a date-only fallback, not an intraday clock).",
         format="delta",
         columns=_columns_from_list(SILVER_ARTICLE_COLUMNS),
     ),
