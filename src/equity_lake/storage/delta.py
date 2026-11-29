@@ -745,6 +745,9 @@ def _backup_old_partitions(table_dir: Path) -> None:
 
 
 __all__ = [
+    # Re-exported so consumers pin the storage write root without reaching through an
+    # imported-only name (devtools/refit_preload reads it to refuse a divergent lake).
+    "LAKE_DIR",
     "DeltaError",
     "DeltaMergeError",
     "DeltaReadError",
