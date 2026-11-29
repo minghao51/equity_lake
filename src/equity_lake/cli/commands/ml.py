@@ -167,19 +167,50 @@ def ml_ablate(
     train_window: TrainWindowOption = 252,
     test_window: TestWindowOption = 21,
     embargo_window: EmbargoWindowOption = 1,
+    with_text: Annotated[
+        bool,
+        typer.Option(
+            "--with-text",
+            help="Compare deterministic text features against the identical text-free baseline (A4 decision rule)",
+        ),
+    ] = False,
     verbose: VerboseOption = False,
 ) -> None:
-    """Ablate enriched vs technical-only features, emit the enrichment-ablation card."""
+    """Ablate enriched vs technical-only features, emit the enrichment-ablation card.
+
+    With ``--with-text`` the comparison arm adds only the deterministic text features and
+    the baseline keeps them off, so both arms are scored on the same purged/embargoed
+    folds; the card records the pre-registered decision rule and its verdict.
+    """
     from equity_lake.features import load_feature_engineer
     from equity_lake.findings.writer import card_path
-    from equity_lake.ml.ablation import run_ablation
+    from equity_lake.ml.ablation import TextArmUnavailable, run_ablation
 
     selected, start_date, end_date, base = _prepare_run(universe, ticker, start, end, output_dir, verbose)
 
     engineer = load_feature_engineer()
     try:
-        enriched = engineer.generate_features([selected], start_date, end_date, include_macro=True)
-        technical = engineer.generate_features([selected], start_date, end_date, include_macro=False)
+        if with_text:
+            # Two arms, identical but for the text flag: the baseline is the text-free
+            # frame and the comparison arm adds only the text block.
+            technical = engineer.generate_features(
+                [selected],
+                start_date,
+                end_date,
+                include_macro=True,
+                include_text_features=False,
+            )
+            enriched = engineer.generate_features(
+                [selected],
+                start_date,
+                end_date,
+                include_macro=True,
+                include_text_features=True,
+            )
+        else:
+            # Pre-existing behaviour, unchanged: macro/sentiment/SEC/analyst vs technical-only.
+            enriched = engineer.generate_features([selected], start_date, end_date, include_macro=True)
+            technical = engineer.generate_features([selected], start_date, end_date, include_macro=False)
     finally:
         engineer.close()
     if enriched.is_empty() or technical.is_empty():
@@ -194,7 +225,13 @@ def ml_ablate(
             test_window=test_window,
             embargo_window=embargo_window,
             base=base,
+            include_text=with_text,
         )
+    except TextArmUnavailable as exc:
+        # A comparison of two identical arms is a fake result, so the named refusal
+        # replaces the card instead of writing a verdict about nothing (A0's lesson).
+        typer.secho(f"Text ablation refused ({exc.reason_code}): {exc.detail}", fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
     except Exception as exc:  # noqa: BLE001 — surface a clean CLI error
         typer.secho(f"ablation failed: {exc}", fg=typer.colors.RED)
         raise typer.Exit(1) from exc

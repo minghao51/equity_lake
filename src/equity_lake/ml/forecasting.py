@@ -78,6 +78,13 @@ NON_FEATURE_COLUMNS = {
     "feature_schema_version",
     "price_adjustment_version",
     "availability_schema_version",
+    # Text enrichment bookkeeping, never predictors: ``text_features_available`` is the
+    # availability flag (the same role as ``label_available_date``/``*_available``), and
+    # ``text_as_of_session`` is the observable session the values were read at — a date,
+    # which would otherwise enter the model matrix as an ordinal day count and act as a
+    # time index. The measured ``text_*`` values stay features.
+    "text_features_available",
+    "text_as_of_session",
     *FEATURE_ACTION_COVERAGE_PROOF_COLUMNS,
     "candidate_action",
     "candidate_source",

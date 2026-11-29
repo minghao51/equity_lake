@@ -14,10 +14,21 @@ arm's model against the other's frame would trip the warn-only ``_check_feature_
 guard (``forecasting.py``). This harness scores each arm on its own columns but
 emits the same warn-only ``feature_skew_detected`` log when the column sets
 differ, and documents the caveat in the card conclusion.
+
+Stage A4 (plan 20261128-01) adds one opt-in mode: ``include_text=True`` compares a
+frame built with ``enable_text_features=True`` against the *identical* frame built
+with the flag off, applies the **pre-registered** :data:`TEXT_DECISION_RULE` to the
+pooled OOS metrics, and records the rule plus its ``supported`` / ``not supported``
+verdict inside the ``text-feature-ablation`` card. A "no lift" verdict is a
+first-class outcome, not a failure. Before scoring, :func:`text_arm_refusal` refuses
+a comparison of two identical arms (no ``02_silver/text_features`` table, no text
+columns, all-null text columns, or ``text_features_available`` all zero), because a
+comparison of identical arms is a fake result (stage A0's lesson).
 """
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 
@@ -25,8 +36,10 @@ import numpy as np
 import polars as pl
 import structlog
 
+from equity_lake.core.paths import SILVER_TEXT_FEATURES_DIR
+from equity_lake.core.schemas import TEXT_FEATURE_VALUE_COLUMNS
 from equity_lake.findings.models import FindingCard, FindingVerdict
-from equity_lake.findings.writer import write_finding_card
+from equity_lake.findings.writer import evidence_dir, refuse_non_finite_json, write_finding_card
 from equity_lake.ml._metrics import DEFAULT_FIT_PARAMS, aggregate_oos, feature_columns, log_to_wandb, resolve_ticker, scale_pos_weight
 from equity_lake.ml.backends import build_estimator, fit_estimator
 from equity_lake.ml.validation import PurgedEmbargoedWalkForwardSplitter
@@ -35,6 +48,116 @@ logger = structlog.get_logger(__name__)
 
 #: Margin (in accuracy units) below which the two arms are considered tied.
 _EPS: float = 0.01
+
+#: Pre-registered decision rule for the text arm (plan 20261128-01 §3 A4-2). Written
+#: before the run and recorded verbatim in the card, so the verdict is judged against a
+#: rule the operator cannot renegotiate after seeing the numbers.
+TEXT_DECISION_RULE: str = (
+    "Text features are worth carrying forward only if, on identical purged/embargoed folds and an "
+    "unchanged test window, pooled out-of-sample accuracy improves by at least 2.0 percentage points "
+    "over the identical text-free baseline AND pooled out-of-sample Brier does not degrade "
+    "(with-text Brier <= baseline Brier)."
+)
+
+#: The accuracy improvement the rule requires, in accuracy units (2 percentage points).
+TEXT_MIN_ACCURACY_GAIN: float = 0.02
+
+#: Stable id of the text-arm card (the enrichment card id is untouched).
+TEXT_ARM_CARD_ID: str = "text-feature-ablation"
+
+#: Evidence artifact (per-arm pooled OOS metrics) written under the card's evidence dir.
+_TEXT_ARM_EVIDENCE_ARTIFACT: str = "ablation-arms.json"
+
+#: Float slack for the rule's two thresholds, so a value that *equals* a bound
+#: (``+0.02`` accuracy, ``+0.0`` Brier) is judged as satisfying it. Rounding noise must
+#: never flip a boundary verdict.
+_RULE_EPS: float = 1e-12
+
+#: Text columns whose presence means the text arm can carry signal: the deterministic
+#: values plus the two join facts the enrichment adds next to them.
+_TEXT_SIGNAL_COLUMNS: tuple[str, ...] = (*TEXT_FEATURE_VALUE_COLUMNS, "text_documents_visible", "text_document_age_days")
+
+#: The refusal reasons :func:`text_arm_refusal` can return, named rather than implied.
+TEXT_ARM_REFUSAL_REASONS: tuple[str, ...] = (
+    "text_features_table_missing",
+    "text_columns_absent",
+    "text_columns_all_null",
+    "text_features_available_all_zero",
+)
+
+
+class TextArmUnavailable(RuntimeError):
+    """The text arm carries no usable signal, so the comparison would be fake.
+
+    Carries the named ``reason_code`` (one of :data:`TEXT_ARM_REFUSAL_REASONS`) and a
+    human-readable ``detail`` naming what failed, so a caller can refuse with the reason
+    instead of writing a card that compares two identical arms.
+    """
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        self.reason_code = reason_code
+        self.detail = detail
+        super().__init__(f"{reason_code}: {detail}")
+
+
+def text_arm_refusal(frame: pl.DataFrame, *, table_path: Path | None = None) -> tuple[str, str] | None:
+    """Return ``(reason_code, detail)`` when the text arm has no usable signal, else ``None``.
+
+    Checked in root-cause order: the silver table itself, then the columns the merge
+    would have added, then whether any of them carries a value, then whether the
+    availability flag ever fires. ``table_path`` overrides the canonical
+    ``02_silver/text_features`` location (tests and alternate lake roots).
+    """
+    resolved_table = SILVER_TEXT_FEATURES_DIR if table_path is None else Path(table_path)
+    if not resolved_table.exists():
+        return (
+            "text_features_table_missing",
+            f"no 02_silver/text_features table at {resolved_table}, so the text arm cannot differ from the baseline",
+        )
+
+    present = [column for column in _TEXT_SIGNAL_COLUMNS if column in frame.columns]
+    if not present:
+        return (
+            "text_columns_absent",
+            f"the with-text frame carries none of {sorted(_TEXT_SIGNAL_COLUMNS)}, so the flag never reached the DAG",
+        )
+
+    populated = [column for column in present if frame[column].null_count() < frame.height]
+    if not populated:
+        return (
+            "text_columns_all_null",
+            f"every text column in the with-text frame is null ({len(present)} columns: {present})",
+        )
+
+    if "text_features_available" in frame.columns:
+        observed = frame["text_features_available"].drop_nulls().unique().to_list()
+        if not any(value != 0 for value in observed):
+            return (
+                "text_features_available_all_zero",
+                "text_features_available is zero on every row of the with-text frame, so no admitted document reached the join",
+            )
+    return None
+
+
+def _text_rule_outcome(with_text: dict[str, float], baseline: dict[str, float]) -> tuple[bool, str]:
+    """Apply :data:`TEXT_DECISION_RULE` to the two arms' pooled OOS metrics.
+
+    Returns ``(supported, explanation)``. Both thresholds are evaluated in accuracy /
+    Brier units on the shared OOS folds; nothing is re-scaled, and a missing fold count
+    is reported as *not* satisfying the rule rather than as a pass.
+    """
+    folds = int(max(float(with_text.get("folds", 0.0)), float(baseline.get("folds", 0.0))))
+    accuracy_gain = float(with_text.get("oos_accuracy", 0.0)) - float(baseline.get("oos_accuracy", 0.0))
+    brier_delta = float(with_text.get("oos_brier", 0.0)) - float(baseline.get("oos_brier", 0.0))
+    if folds == 0:
+        return False, "no out-of-sample folds were available, so the rule's thresholds could not be met"
+    accuracy_ok = accuracy_gain >= TEXT_MIN_ACCURACY_GAIN - _RULE_EPS
+    brier_ok = brier_delta <= _RULE_EPS
+    explanation = (
+        f"accuracy gain {accuracy_gain:+.4f} ({'meets' if accuracy_ok else 'misses'} the +{TEXT_MIN_ACCURACY_GAIN:.2f} bar); "
+        f"Brier delta {brier_delta:+.4f} ({'does not degrade' if brier_ok else 'degrades'})"
+    )
+    return accuracy_ok and brier_ok, explanation
 
 
 def _feature_columns_for(df: pl.DataFrame) -> list[str]:
@@ -143,6 +266,126 @@ def _build_ablation_card(
     )
 
 
+def _build_text_card(
+    with_text: dict[str, float],
+    baseline: dict[str, float],
+    *,
+    ticker: str,
+    with_text_feature_count: int,
+    baseline_feature_count: int,
+    train_window: int,
+    test_window: int,
+    embargo_window: int,
+    label_horizon_days: int,
+    text_columns: list[str],
+    shared_rows: int,
+    skew_detected: bool,
+) -> FindingCard:
+    """Build the ``text-feature-ablation`` card, recording the rule and its verdict.
+
+    The verdict is *computed* by :func:`_text_rule_outcome` from the two arms' pooled
+    OOS metrics; a verdict of "not supported" is an ordinary, expected outcome (the
+    plan's stop rule: keep the code, publish the negative card). ``verdict`` maps the
+    rule's answer onto the card vocabulary: ``supported`` -> ``positive``, ``not
+    supported`` -> ``negative``, and no OOS folds -> ``inconclusive``. The literal
+    ``supported`` / ``not supported`` words are recorded in ``scope``.
+    """
+    supported, explanation = _text_rule_outcome(with_text, baseline)
+    folds = int(max(float(with_text.get("folds", 0.0)), float(baseline.get("folds", 0.0))))
+    accuracy_gain = float(with_text.get("oos_accuracy", 0.0)) - float(baseline.get("oos_accuracy", 0.0))
+    brier_delta = float(with_text.get("oos_brier", 0.0)) - float(baseline.get("oos_brier", 0.0))
+    rule_verdict = "supported" if supported else "not supported"
+
+    skew_note = " Cross-scoring arms trips warn-only feature-skew (D12)." if skew_detected else ""
+    if folds == 0:
+        verdict: FindingVerdict = "inconclusive"
+    elif supported:
+        verdict = "positive"
+    else:
+        verdict = "negative"
+    conclusion = (
+        f"Pre-registered text rule {rule_verdict}: {explanation}; "
+        f"accuracy {float(baseline.get('oos_accuracy', 0.0)):.4f} -> {float(with_text.get('oos_accuracy', 0.0)):.4f}, "
+        f"Brier {float(baseline.get('oos_brier', 0.0)):.4f} -> {float(with_text.get('oos_brier', 0.0)):.4f} on the same folds.{skew_note}"
+    )
+
+    metrics = {
+        "with_text_accuracy": float(with_text.get("oos_accuracy", 0.0)),
+        "baseline_accuracy": float(baseline.get("oos_accuracy", 0.0)),
+        "accuracy_gain": float(accuracy_gain),
+        "with_text_brier": float(with_text.get("oos_brier", 0.0)),
+        "baseline_brier": float(baseline.get("oos_brier", 0.0)),
+        "brier_delta": float(brier_delta),
+        "with_text_precision": float(with_text.get("oos_precision", 0.0)),
+        "baseline_precision": float(baseline.get("oos_precision", 0.0)),
+        "with_text_feature_count": float(with_text_feature_count),
+        "baseline_feature_count": float(baseline_feature_count),
+        "folds": float(folds),
+        "n_oos": float(with_text.get("n_oos", 0.0)),
+    }
+    return FindingCard(
+        id=TEXT_ARM_CARD_ID,
+        axis="ablation",
+        claim=(
+            "Deterministic text features (02_silver/text_features) beat the identical text-free baseline "
+            f"by at least {TEXT_MIN_ACCURACY_GAIN * 100:.0f} percentage points of pooled OOS accuracy "
+            "without degrading Brier."
+        ),
+        verdict=verdict,
+        conclusion=conclusion,
+        metrics=metrics,
+        evidence_refs=[],
+        run_date=date.today(),
+        scope={
+            "tickers": [ticker],
+            "decision_rule": TEXT_DECISION_RULE,
+            "decision_rule_verdict": rule_verdict,
+            "decision_rule_evaluation": explanation,
+            "accuracy_gain_min": TEXT_MIN_ACCURACY_GAIN,
+            "arms": {
+                "with_text": "include_macro=True, enable_text_features=True",
+                "baseline": "include_macro=True, enable_text_features=False",
+            },
+            "text_columns_scored": list(text_columns),
+            "reproduce": "uv run equity ml ablate --with-text",
+            "train_window": train_window,
+            "test_window": test_window,
+            "embargo_window": embargo_window,
+            "label_horizon_days": label_horizon_days,
+            "identical_folds": True,
+            "test_window_unchanged": True,
+            "shared_oos_rows": shared_rows,
+            "feature_skew_warn_only": True,
+        },
+    )
+
+
+def _write_text_arm_evidence(
+    with_text: dict[str, float],
+    baseline: dict[str, float],
+    *,
+    text_columns: list[str],
+    base: Path | None,
+) -> str:
+    """Write the per-arm pooled OOS metrics as the card's evidence artifact.
+
+    Reuses the existing findings evidence-directory convention (no new report type):
+    ``<base>/text-feature-ablation/ablation-arms.json``. The payload is walked by the
+    writer's shared non-finite refusal first, so a NaN cannot become "evidence".
+    """
+    path = evidence_dir(TEXT_ARM_CARD_ID, base=base) / _TEXT_ARM_EVIDENCE_ARTIFACT
+    payload = {
+        "card_id": TEXT_ARM_CARD_ID,
+        "decision_rule": TEXT_DECISION_RULE,
+        "with_text": with_text,
+        "baseline": baseline,
+        "text_columns": list(text_columns),
+    }
+    refuse_non_finite_json(_TEXT_ARM_EVIDENCE_ARTIFACT, payload)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    return str(path)
+
+
 def run_ablation(
     *,
     enriched_features: pl.DataFrame,
@@ -153,6 +396,8 @@ def run_ablation(
     embargo_window: int = 1,
     label_horizon_days: int = 1,
     base: Path | None = None,
+    include_text: bool = False,
+    text_table_path: Path | None = None,
 ) -> FindingCard:
     """Score enriched vs technical-only features on the same OOS folds.
 
@@ -163,7 +408,26 @@ def run_ablation(
     the arms are intersected onto the shared dates. The same
     :class:`PurgedEmbargoedWalkForwardSplitter` folds are applied to both arms
     so the comparison is apple-to-apple. Writes and returns the card.
+
+    ``include_text=True`` selects the text arm (plan 20261128-01 §3 A4):
+    ``enriched_features`` is then the **with-text** frame and ``technical_features``
+    the *identical* frame built with the text flag off, so the only difference
+    between the arms is the text block. The card becomes
+    ``text-feature-ablation`` and is judged against the pre-registered
+    :data:`TEXT_DECISION_RULE`. A "not supported" verdict is an ordinary result.
+
+    Raises:
+        TextArmUnavailable: when the text arm carries no usable signal (no silver
+            ``text_features`` table, no text columns, all text columns null, or
+            ``text_features_available`` all zero). Scoring two identical arms would
+            produce a fake comparison, so the run is refused before it is scored.
+            ``text_table_path`` overrides the canonical table location.
     """
+    if include_text:
+        refusal = text_arm_refusal(enriched_features, table_path=text_table_path)
+        if refusal is not None:
+            raise TextArmUnavailable(*refusal)
+
     enriched_df = enriched_features.sort("date").filter(pl.col("next_day_return").is_not_null())
     technical_df = technical_features.sort("date").filter(pl.col("next_day_return").is_not_null())
 
@@ -218,21 +482,48 @@ def run_ablation(
     )
 
     resolved_ticker = resolve_ticker(enriched_features, ticker)
-    card = _build_ablation_card(
-        enriched_metrics,
-        technical_metrics,
-        ticker=resolved_ticker,
-        enriched_feature_count=len(enriched_cols),
-        technical_feature_count=len(technical_cols),
-        train_window=train_window,
-        test_window=test_window,
-        embargo_window=embargo_window,
-        label_horizon_days=label_horizon_days,
-        skew_detected=skew_detected,
-    )
+    if include_text:
+        text_columns = [column for column in TEXT_FEATURE_VALUE_COLUMNS if column in enriched_df.columns]
+        card = _build_text_card(
+            enriched_metrics,
+            technical_metrics,
+            ticker=resolved_ticker,
+            with_text_feature_count=len(enriched_cols),
+            baseline_feature_count=len(technical_cols),
+            train_window=train_window,
+            test_window=test_window,
+            embargo_window=embargo_window,
+            label_horizon_days=label_horizon_days,
+            text_columns=text_columns,
+            shared_rows=shared_n,
+            skew_detected=skew_detected,
+        )
+        artifact = _write_text_arm_evidence(enriched_metrics, technical_metrics, text_columns=text_columns, base=base)
+        card = card.model_copy(update={"evidence_refs": [artifact]})
+    else:
+        card = _build_ablation_card(
+            enriched_metrics,
+            technical_metrics,
+            ticker=resolved_ticker,
+            enriched_feature_count=len(enriched_cols),
+            technical_feature_count=len(technical_cols),
+            train_window=train_window,
+            test_window=test_window,
+            embargo_window=embargo_window,
+            label_horizon_days=label_horizon_days,
+            skew_detected=skew_detected,
+        )
     write_finding_card(card, base=base)
     log_to_wandb([card])
     return card
 
 
-__all__ = ["run_ablation"]
+__all__ = [
+    "TEXT_ARM_CARD_ID",
+    "TEXT_ARM_REFUSAL_REASONS",
+    "TEXT_DECISION_RULE",
+    "TEXT_MIN_ACCURACY_GAIN",
+    "TextArmUnavailable",
+    "run_ablation",
+    "text_arm_refusal",
+]
