@@ -1,134 +1,237 @@
 """Unit tests for the unified CLI (__main__.py)."""
 
 import json
+import math
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, Self
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import pandas as pd
 import polars as pl
 import pytest
 import typer
 from click.testing import Result
+from deltalake import write_deltalake
 from typer.testing import CliRunner
 
 from equity_lake.cli.__main__ import app
-from equity_lake.core.paths import LAKE_DIR
-from equity_lake.ingestion.types import SourceOutcome, SourceStatus
+from equity_lake.core.availability import VendorEventCoverageProof
+from equity_lake.core.paths import DUCKDB_DEFAULT_PATH, LAKE_DIR
+from equity_lake.ingestion.corporate_actions import coverage_frame_for_write
 from tests.helpers.cli import strip_ansi  # pyright: ignore[reportMissingImports] -- resolved by pytest's rootdir sys.path
 
 runner = CliRunner()
 
+#: The opt-in weak coverage basis (ADR-0032): vendor event lists carry no source clock.
+WEAK_BASIS = "vendor_events_no_clock"
 
-class TestUnifiedCLI:
-    def test_cli_help(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "Equity Lake" in result.stdout
-
-    def test_ingest_command_exists(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "ingest" in result.stdout
-
-    def test_pipeline_command_exists(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "pipeline" in result.stdout
-
-    def test_backtest_command_exists(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "backtest" in result.stdout
-
-    def test_signal_command_exists(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "signal" in result.stdout
-
-    def test_validate_command_exists(self) -> None:
-        result = runner.invoke(app, ["--help"])
-        assert result.exit_code == 0
-        assert "validate" in result.stdout
+#: A tickers.yaml that passes every structural check (used as a valid fixture, never read from the repo).
+VALID_TICKERS_YAML = """
+version: "1"
+markets:
+  us:
+    currency: USD
+    description: United States
+    tickers:
+      - symbol: AAPL
+        name: Apple Inc.
+        exchange: NASDAQ
+        sector: Technology
+        active: true
+        priority: 10
+"""
 
 
-class TestLabelRepairSubcommands:
-    def test_label_repair_help(self) -> None:
-        result = runner.invoke(app, ["label-repair", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "report" in help_stdout.lower()
-        assert "--repair" in help_stdout
+@pytest.fixture
+def lake_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect every canonical lake/log/model root at *tmp_path*.
+
+    Each module binds the constant at import, so redirecting ``core.paths`` alone
+    would leave the writer (``storage.delta``) and the partition-coverage read
+    (``ingestion.orchestrator``) pointed at the developer's real lake. The modules
+    that derive import-time constants from these roots are imported *before* the
+    redirect, so a patch can never hit a half-built ``relative_to(LAKE_DIR)``.
+
+    The per-market bronze constants are redirected too: ``core.paths.market_dir``
+    resolves through them at call time, so a reader that skipped the redirect
+    (``equity query`` builds its Delta views that way) would scan the real lake.
+    """
+    import equity_lake.ingestion.orchestrator  # noqa: F401 -- bound LAKE_DIR at import
+    import equity_lake.ingestion.types  # noqa: F401 -- MARKET_DIR_MAP is import-time
+    import equity_lake.signals.readiness  # noqa: F401 -- RESET_DATASET_TREES is import-time
+    import equity_lake.storage.delta  # noqa: F401 -- bound LAKE_DIR at import
+
+    lake = tmp_path / "lake"
+    market_data = lake / "01_bronze" / "market_data"
+    for target, value in (
+        ("equity_lake.core.paths.DATA_DIR", tmp_path),
+        ("equity_lake.core.paths.LAKE_DIR", lake),
+        ("equity_lake.core.paths.LOGS_DIR", tmp_path / "logs"),
+        ("equity_lake.core.paths.MODELS_DIR", tmp_path / "models"),
+        ("equity_lake.core.paths.BRONZE_MARKET_DATA_DIR", market_data),
+        ("equity_lake.core.paths.US_EQUITY_DIR", market_data / "us_equity"),
+        ("equity_lake.core.paths.CN_ASHARE_DIR", market_data / "cn_ashare"),
+        ("equity_lake.core.paths.HK_SG_EQUITY_DIR", market_data / "hk_sg_equity"),
+        ("equity_lake.core.paths.JPX_EQUITY_DIR", market_data / "jpx_equity"),
+        ("equity_lake.core.paths.KRX_EQUITY_DIR", market_data / "krx_equity"),
+        ("equity_lake.storage.delta.LAKE_DIR", lake),
+        ("equity_lake.ingestion.orchestrator.LAKE_DIR", lake),
+        ("equity_lake.signals.readiness.LAKE_DIR", lake),
+        ("equity_lake.signals.readiness.DATA_DIR", tmp_path),
+    ):
+        monkeypatch.setattr(target, value)
+    return lake
 
 
-class TestSignalSubcommands:
-    def test_signal_scan_help(self) -> None:
-        result = runner.invoke(app, ["signal", "scan", "--help"])
-        assert result.exit_code == 0
-        assert "without scanning" in result.stdout
+def _business_days(start: date, count: int) -> list[date]:
+    days: list[date] = []
+    current = start
+    while len(days) < count:
+        if current.weekday() < 5:
+            days.append(current)
+        current += timedelta(days=1)
+    return days
 
-    def test_signal_history_help(self) -> None:
-        result = runner.invoke(app, ["signal", "history", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--date" in help_stdout
-        assert "--limit" in help_stdout
+
+def _weak_proof() -> VendorEventCoverageProof:
+    """Strictly clockless coverage: the vendor event list, with no source clock at all."""
+    return VendorEventCoverageProof(
+        market="us_equity", mic="XNAS", symbol="AAPL", source="yahoo", coverage_start=date(2024, 1, 1), coverage_end=date(2024, 6, 30)
+    )
+
+
+def _scoped_lake(root: Path, *, proof: VendorEventCoverageProof | None = None) -> list[date]:
+    """Write bronze prices, silver actions and one coverage proof under *root*.
+
+    Mirrors the on-disk shape ``equity features`` reads: one oscillating AAPL price
+    series (a monotonic one leaves RSI undefined), one split per ticker, and the
+    coverage proof that decides whether the requested basis is admissible.
+    """
+    days = _business_days(date(2024, 1, 1), 90)
+    close = [100.0 + 8 * math.sin(index / 2.5) + index * 0.05 for index in range(len(days))]
+    market_dir = root / "01_bronze" / "market_data" / "us_equity"
+    market_dir.mkdir(parents=True)
+    prices = pl.DataFrame(
+        {
+            "market": ["us_equity"] * len(days),
+            "mic": ["XNAS"] * len(days),
+            "symbol": ["AAPL"] * len(days),
+            "ticker": ["AAPL"] * len(days),
+            "date": days,
+            "open": [value - 0.5 for value in close],
+            "high": [value + 1.0 for value in close],
+            "low": [value - 1.0 for value in close],
+            "close": close,
+            "volume": [1_000_000.0 + (index % 10) * 1_000 for index in range(len(days))],
+        },
+        schema_overrides={"date": pl.Date},
+    )
+    write_deltalake(str(market_dir), prices.to_arrow(), mode="append")
+    actions_dir = root / "02_silver" / "corporate_actions" / "us_equity"
+    actions_dir.mkdir(parents=True)
+    actions = pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "ex_date": [days[60]],
+            "action": ["split"],
+            "value": [0.5],
+            "source": ["yahoo"],
+            "ingested_at": [datetime.combine(days[0], datetime.min.time())],
+            "source_available_at": [None],
+        },
+        schema_overrides={"ex_date": pl.Date, "ingested_at": pl.Datetime("us"), "source_available_at": pl.Datetime("us", "UTC")},
+    )
+    write_deltalake(str(actions_dir), actions.to_arrow(), mode="append")
+    if proof is not None:
+        coverage_dir = root / "02_silver" / "corporate_action_coverage" / "us_equity"
+        coverage_dir.mkdir(parents=True)
+        write_deltalake(str(coverage_dir), coverage_frame_for_write([proof]).to_arrow(), mode="append")
+    return days
+
+
+def _files(root: Path) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def _vendor_frame(names: list[str], start: str, end: str) -> pd.DataFrame:
+    """yfinance's ``group_by="ticker"`` shape: flat for one ticker, MultiIndex for a batch.
+
+    A flat frame for a multi-ticker batch is discarded by the source adapter (it
+    cannot attribute rows per ticker), so the vendor stand-in has to mirror the real
+    shape or the run silently fetches nothing.
+    """
+    first = pd.Timestamp(start)
+    last = max(first, pd.Timestamp(end) - pd.Timedelta(days=1))
+    index = pd.DatetimeIndex(pd.bdate_range(first, last)).set_names("Date")
+    columns = {"Open": 10.0, "High": 11.0, "Low": 9.0, "Close": 10.5, "Adj Close": 10.5, "Volume": 1_000_000}
+    per_ticker = {name: pd.DataFrame({key: [value] * len(index) for key, value in columns.items()}, index=index) for name in names}
+    return per_ticker[names[0]] if len(names) == 1 else pd.concat(per_ticker, axis=1)
+
+
+def _fake_vendor(calls: list[list[str]]) -> Any:
+    """A ``yfinance.download`` stand-in that records the requested scope and returns rows."""
+
+    def download(tickers: Any, **kwargs: Any) -> pd.DataFrame:
+        names = [tickers] if isinstance(tickers, str) else list(tickers)
+        calls.append(names)
+        return _vendor_frame(names, kwargs["start"], kwargs["end"])
+
+    return download
+
+
+def _bronze_frame(lake: Path, market: str = "us_equity") -> pl.DataFrame:
+    """Read the written bronze table back: the evidence an ingest assertion should carry."""
+    return pl.read_delta(str(lake / "01_bronze" / "market_data" / market))
+
+
+def _fake_forecaster(**attributes: Any) -> type:
+    """Build a ``PriceForecaster`` stand-in with the given summary/prediction payloads."""
+
+    class FakeForecaster:
+        summary: dict[str, Any] | None = None
+        prediction: dict[str, Any] | None = None
+
+        def __init__(self, **_kwargs: Any) -> None: ...
+
+        def train_model(self, _ticker: str, _start: date, _end: date, **_kwargs: Any) -> None: ...
+
+        def last_training_summary(self) -> dict[str, Any]:
+            return dict(self.summary or {})
+
+        def predict(self, ticker: str, prediction_date: date) -> dict[str, Any]:
+            return {**(self.prediction or {}), "ticker": ticker, "date": str(prediction_date)}
+
+        def close(self) -> None: ...
+
+    return type("FakeForecaster", (FakeForecaster,), attributes)
 
 
 class TestDoctorCommand:
-    def test_doctor_help(self) -> None:
-        result = runner.invoke(app, ["doctor", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--as-of" in help_stdout
-        assert "read-only" in help_stdout
+    def test_doctor_does_not_initialize_runtime_paths(self, lake_roots: Path, tmp_path: Path) -> None:
+        """``doctor`` is read-only: it must not create the runtime dirs every other command ensures.
 
-    def test_doctor_does_not_initialize_runtime_paths(self) -> None:
-        with (
-            patch("equity_lake.cli._app.ensure_dirs") as ensure,
-            patch("equity_lake.signals.readiness.build_tracking_readiness", side_effect=ValueError("invalid fixture")),
-        ):
-            result = runner.invoke(app, ["doctor"])
-        assert result.exit_code == 1
-        ensure.assert_not_called()
-
-
-class TestValidateSubcommands:
-    def test_validate_check_help(self) -> None:
-        result = runner.invoke(app, ["validate", "check", "--help"])
-        assert result.exit_code == 0
-
-    def test_validate_profile_help(self) -> None:
-        result = runner.invoke(app, ["validate", "profile", "--help"])
-        assert result.exit_code == 0
-
-    def test_validate_drift_help(self) -> None:
-        result = runner.invoke(app, ["validate", "drift", "--help"])
-        assert result.exit_code == 0
+        Falsified by: dropping ``doctor`` from the callback's skip set, which makes
+        ``ensure_dirs()`` create the lake, logs and models roots on a read-only observation.
+        The report itself runs for real against an empty (temporary) lake.
+        """
+        result = runner.invoke(app, ["doctor"])
+        assert result.exit_code == 0, result.stdout
+        assert "storage_schema" in result.stdout  # the observation really ran
+        assert not lake_roots.exists()
+        assert not (tmp_path / "logs").exists()
+        assert not (tmp_path / "models").exists()
 
 
 class TestDashboardSubcommands:
-    def test_dashboard_build_help(self) -> None:
-        result = runner.invoke(app, ["dashboard", "build", "--help"])
-        assert result.exit_code == 0
-
-    def test_dashboard_serve_help(self) -> None:
-        result = runner.invoke(app, ["dashboard", "serve", "--help"])
-        assert result.exit_code == 0
-
-    def test_dashboard_h00_build_help(self) -> None:
-        result = runner.invoke(app, ["dashboard", "h00-build", "--help"])
-        assert result.exit_code == 0
-        assert "offline" in result.stdout
-
-    def test_dashboard_h00_preview_help(self) -> None:
-        result = runner.invoke(app, ["dashboard", "h00-preview", "--help"])
-        assert result.exit_code == 0
-        assert "loopback" in result.stdout.lower()
-
     def test_dashboard_launcher_binds_loopback(self) -> None:
-        with patch("equity_lake.cli.__main__.subprocess.run") as run:
+        """The launcher must pass an explicit loopback bind address to streamlit.
+
+        ``subprocess.run`` is the process boundary: the assertion is on the argv the
+        launcher builds, so the command itself never starts a server.
+        """
+        with patch("subprocess.run") as run:
             run.return_value.returncode = 0
             result = runner.invoke(app, ["dashboard", "serve"])
         assert result.exit_code == 0
@@ -136,387 +239,439 @@ class TestDashboardSubcommands:
         assert command[command.index("--server.address") + 1] == "127.0.0.1"
 
 
-class TestBootstrapSubcommands:
-    def test_bootstrap_sample_help(self) -> None:
-        result = runner.invoke(app, ["bootstrap", "sample", "--help"])
-        assert result.exit_code == 0
-        # F9/T7: the help states the sandbox layout and points at the strict option.
-        assert "sandbox" in result.stdout
-        assert "demo seed" in result.stdout
+class TestIngestWritesTheLake:
+    """``ingest`` for real: the lake is redirected and only the vendor download is faked."""
+
+    @pytest.mark.parametrize("market_flag", ["us", "us_equity"], ids=["short-alias", "long-key"])
+    def test_ingest_lands_the_partition_under_the_canonical_route(self, lake_roots: Path, market_flag: str) -> None:
+        """Both market vocabularies canonicalize to ``us_equity`` and the row really lands (ADR-0010)."""
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", market_flag, "--tickers", "AAPL"])
+
+        assert result.exit_code == 0, result.stdout
+        assert "us_equity: written" in strip_ansi(result.stdout)
+        partitions = sorted(path.name for path in (lake_roots / "01_bronze" / "market_data" / "us_equity").glob("date=*"))
+        assert partitions == ["date=2024-01-02"]
+        assert calls == [["AAPL"]], "the run must reach the vendor fetch, or the write proves nothing"
+        stored = _bronze_frame(lake_roots)
+        assert stored["ticker"].to_list() == ["AAPL"]
+        assert stored["close"].to_list() == [10.5]
+
+    def test_ingest_resolves_identity_from_the_current_ticker_config(self, lake_roots: Path) -> None:
+        """A MIC-less vendor row must arrive identified, and an explicit scope is never widened.
+
+        yfinance supplies no MIC/exchange, so the adapter resolves it from the exact
+        current ticker config (``identity_provenance=current_ticker_config``). Falsified
+        by: dropping ``ticker_config`` at the CLI seam (every us_equity row then fails
+        ``LegacyIdentityUnavailableError`` and nothing is written) or by passing the
+        configured universe instead of ``--tickers``.
+        """
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "us_equity", "--tickers", "AAPL,MSFT,AAPL"])
+
+        assert result.exit_code == 0, result.stdout
+        assert calls == [["AAPL", "MSFT"]], "an explicit scope must reach the vendor deduplicated and un-widened"
+        stored = _bronze_frame(lake_roots)
+        assert stored.select("ticker", "mic", "identity_provenance").rows() == [
+            ("AAPL", "XNAS", "current_ticker_config"),
+            ("MSFT", "XNAS", "current_ticker_config"),
+        ]
+
+    def test_ingest_is_idempotent_for_an_already_written_partition(self, lake_roots: Path) -> None:
+        """Re-running the same date is a planned skip: no re-fetch, no new row, no duplicate key."""
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            first = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "us_equity", "--tickers", "AAPL"])
+            second = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "us_equity", "--tickers", "AAPL"])
+
+        assert first.exit_code == 0, first.stdout
+        assert second.exit_code == 0, second.stdout
+        assert "us_equity: written" in strip_ansi(first.stdout)
+        assert "us_equity: skipped_existing" in strip_ansi(second.stdout)
+        assert len(calls) == 1, "the second run re-fetched a partition it already had"
+        assert _bronze_frame(lake_roots).height == 1
 
 
-class TestArenaReportSubcommands:
-    def test_arena_run_help(self) -> None:
-        result = runner.invoke(app, ["arena", "run", "--help"])
-        assert result.exit_code == 0
-        assert "FindingCards" in result.stdout
+class TestIngestRefusals:
+    """Refusals that happen before any fetch: no seam needs to be stubbed."""
 
-    def test_arena_run_help_documents_lake_option(self) -> None:
-        """--lake lets the arena read an auxiliary lake (e.g. the demo sample lake)."""
-        result = runner.invoke(app, ["arena", "run", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--lake" in help_stdout
-        assert "canonical lake" in help_stdout
-
-    def test_arena_run_help_documents_completion_exit_policy(self) -> None:
-        """F04: the help states the PARTIAL label and the nonzero exit policy."""
-        result = runner.invoke(app, ["arena", "run", "--help"])
-        assert result.exit_code == 0
-        assert "PARTIAL" in result.stdout
-        assert "Exit codes" in result.stdout
-        assert "evaluated" in result.stdout and "ineligible" in result.stdout
-
-    def test_report_backtest_help(self) -> None:
-        """E01b.2: the single report publishes run + attempt evidence, not a legacy dir."""
-        result = runner.invoke(app, ["report", "backtest", "--help"])
-        assert result.exit_code == 0
-        assert "attempt evidence" in result.stdout
-        # The help panel wraps at the runner width, so assert the stable words, not a
-        # phrase that a new option can re-wrap.
-        assert "Findings root" in result.stdout
-        assert "undated" in result.stdout
-
-
-class TestPortfolioSubcommands:
-    """P01b import plus the P02 read reports on the private-ledger sub-app."""
-
-    def test_portfolio_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "--help"], env={"COLUMNS": "180"})
-        assert result.exit_code == 0
-        assert "canonical CSV" in result.stdout
-        assert "import" in result.stdout
-        # P02: the three frozen read reports are registered, not stubbed.
-        for present in ("positions", "summary", "reconcile", "migrate"):
-            assert present in result.stdout
-
-    def test_portfolio_import_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "import", "--help"], env={"COLUMNS": "180"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--file" in help_stdout
-        assert "--dry-run" in help_stdout
-        assert "--account" in help_stdout
-        # ADR-0024 decision 13: the canonical CSV is the only accepted input and
-        # --dry-run writes nothing at all.
-        assert "canonical CSV" in help_stdout
-        assert "writes nothing" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_positions_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "positions", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--as-of" in help_stdout
-        assert "--marks" in help_stdout
-        assert "--account" in help_stdout
-        assert "--max-stale-sessions" in help_stdout
-        assert "effective-date reconstruction" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_summary_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "summary", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--as-of" in help_stdout
-        assert "--marks" in help_stdout
-        assert "withholding are **unavailable**, not zero" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_reconcile_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "reconcile", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--as-of" in help_stdout
-        assert "--statement" in help_stdout
-        assert "0.00000001 share and 0.01 USD" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_migrate_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "migrate", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--apply" in help_stdout
-        assert "--report-only" in help_stdout
-        # ADR-0031: the default writes nothing and there is no down-migration.
-        assert "writes nothing" in help_stdout
-        assert "no down-migration" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_backup_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "backup", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--output-dir" in help_stdout
-        assert "--apply" in help_stdout
-        # RS-P02 / ADR-0031 decision 3: report-only default, local copy only, no pruning.
-        assert "writes nothing" in help_stdout
-        assert "off-host" in help_stdout
-        assert "pruning" in help_stdout
-        assert "Exit codes" in help_stdout
-
-    def test_portfolio_backups_help(self) -> None:
-        result = runner.invoke(app, ["portfolio", "backups", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--directory" in help_stdout
-        assert "read-only" in help_stdout
-        assert "Exit codes" in help_stdout
-
-
-class TestDemoSubcommands:
-    def test_demo_seed_help(self) -> None:
-        result = runner.invoke(app, ["demo", "seed", "--help"])
-        assert result.exit_code == 0
-        assert "offline-safe" in result.stdout or "synthetic" in result.stdout.lower()
-
-
-class TestMlSubcommands:
-    def test_ml_compare_help(self) -> None:
-        result = runner.invoke(app, ["ml", "compare", "--help"])
-        assert result.exit_code == 0
-        assert "FindingCards" in result.stdout
-
-    def test_ml_ablate_help(self) -> None:
-        result = runner.invoke(app, ["ml", "ablate", "--help"])
-        assert result.exit_code == 0
-        assert "enrichment-ablation" in result.stdout or "ablation" in result.stdout.lower()
-
-    def test_ml_ablate_help_documents_with_text(self) -> None:
-        """Stage A4's ``--with-text`` option is advertised in the command's help."""
-        result = runner.invoke(app, ["ml", "ablate", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--with-text" in help_stdout
-        assert "text-free baseline" in help_stdout
-
-    def test_ml_train_help(self) -> None:
-        result = runner.invoke(app, ["ml", "train", "--help"])
-        assert result.exit_code == 0
-        assert "backend" in result.stdout.lower()
-
-
-class TestApiSubcommands:
-    def test_api_serve_help(self) -> None:
-        result = runner.invoke(app, ["api", "serve", "--help"], env={"COLUMNS": "180"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "API" in help_stdout or "api" in help_stdout.lower()
-        assert "non-loopback" in help_stdout  # guard documented in --host help
-        assert "--allow-unauthenticated-exposure" in help_stdout
-
-
-class TestApiServeNonLoopbackGuard:
-    """--host outside loopback must warn + confirm before exposing the unauthenticated API."""
-
-    def test_loopback_host_serves_without_prompt(self) -> None:
-        with patch("uvicorn.run") as mock_run:
-            result = runner.invoke(app, ["api", "serve"])
-        assert result.exit_code == 0
-        mock_run.assert_called_once()
-        assert "WARNING" not in result.stdout
-
-    def test_non_loopback_host_aborts_without_confirmation(self) -> None:
-        with patch("uvicorn.run") as mock_run:
-            result = runner.invoke(app, ["api", "serve", "--host", "0.0.0.0"], input="n\n")
-        assert result.exit_code == 1
-        mock_run.assert_not_called()
-        assert "UNAUTHENTICATED" in result.stdout
-
-    def test_non_loopback_host_aborts_on_eof(self) -> None:
-        """Non-interactive runs (no stdin) must abort, never serve silently (safe for CI)."""
-        with patch("uvicorn.run") as mock_run:
-            result = runner.invoke(app, ["api", "serve", "--host", "0.0.0.0"], input="")
-        assert result.exit_code != 0
-        mock_run.assert_not_called()
-
-    def test_non_loopback_host_confirmed_proceeds(self) -> None:
-        with patch("uvicorn.run") as mock_run:
-            result = runner.invoke(app, ["api", "serve", "--host", "0.0.0.0"], input="y\n")
-        assert result.exit_code == 0
-        mock_run.assert_called_once()
-        kwargs = mock_run.call_args.kwargs
-        assert kwargs["host"] == "0.0.0.0"
-
-
-class TestConfigSubcommands:
-    def test_config_show_help(self) -> None:
-        result = runner.invoke(app, ["config", "show", "--help"])
-        assert result.exit_code == 0
-
-    def test_config_validate_help(self) -> None:
-        result = runner.invoke(app, ["config", "validate", "--help"])
-        assert result.exit_code == 0
-
-
-class TestNativeCommands:
-    def test_ingest_command_invokes_business_logic(self) -> None:
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.WRITTEN), "cn_ashare": SourceOutcome(SourceStatus.WRITTEN)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes) as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--dry-run", "--markets", "us,cn"])
-            assert result.exit_code == 0
-            mock_ingest.assert_called_once()
-            # Short flag values are canonicalized at parse (ADR-0010).
-            assert mock_ingest.call_args.kwargs["markets"] == ["us_equity", "cn_ashare"]
-
-    def test_ingest_command_accepts_long_market_keys(self) -> None:
-        """Both vocabularies are accepted at the CLI boundary and canonicalized."""
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.WRITTEN)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes) as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--dry-run", "--markets", "us_equity"])
-            assert result.exit_code == 0
-            assert mock_ingest.call_args.kwargs["markets"] == ["us_equity"]
-
-    def test_ingest_command_rejects_unknown_market(self) -> None:
+    def test_ingest_rejects_an_unknown_market(self, lake_roots: Path) -> None:
         """A typo'd --markets value exits 1 instead of becoming a silent no-op."""
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion") as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--markets", "uss"])
-        assert result.exit_code == 1
-        assert "Unknown market" in result.stdout
-        mock_ingest.assert_not_called()
+        result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "uss"])
 
-    def test_ingest_resolves_default_markets_when_omitted(self) -> None:
+        assert result.exit_code == 1
+        assert "Unknown market 'uss'" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+    def test_ingest_rejects_an_explicitly_empty_ticker_scope(self, lake_roots: Path) -> None:
+        """An explicit empty scope is refused, never broadened to the configured universe."""
+        result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--tickers", ""])
+
+        assert result.exit_code == 1
+        assert "empty scope" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+    def test_ingest_falls_back_to_the_configured_markets(self, lake_roots: Path, tmp_path: Path) -> None:
         """Regression test (P0): ingest without --markets must fall back to settings defaults.
 
-        Previously the CLI passed ``markets=[]`` which made ``run_daily_ingestion``
-        log ``all_markets_up_to_date`` and return ``{}`` — a silent no-op reported
-        as success.
+        Previously the CLI passed ``markets=[]``, which made ``run_daily_ingestion`` log
+        ``all_markets_up_to_date`` and return ``{}`` — a silent no-op reported as success.
+
+        The evidence is the refusal list on a non-canonical root: it names exactly the
+        configured markets minus the ``us_equity`` slice, which is only non-empty if the
+        fallback resolved a real list.
         """
         from equity_lake.core.config import get_settings
 
-        expected = list(get_settings().ingestion.default_markets)
-        assert expected, "settings.ingestion.default_markets must be non-empty for this test to be meaningful"
-        outcomes = {m: SourceOutcome(SourceStatus.SKIPPED_EXISTING) for m in expected}
+        configured = list(get_settings().ingestion.default_markets)
+        assert configured, "settings.ingestion.default_markets must be non-empty for this test to be meaningful"
+        slice_root = tmp_path / "slice_root"
+        slice_root.mkdir()
 
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes) as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--dry-run"])
+        result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--lake-dir", str(slice_root)])
 
-        assert result.exit_code == 0
-        mock_ingest.assert_called_once()
-        markets_passed = mock_ingest.call_args.kwargs["markets"]
-        assert markets_passed == expected
-        assert len(markets_passed) > 0
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 1, out
+        assert "refused market(s):" in out
+        refused = out.split("refused market(s):", 1)[1].splitlines()[0]
+        assert sorted(part.strip() for part in refused.split(",")) == sorted(market for market in configured if market != "us_equity")
 
-    def test_config_show_outputs_settings(self) -> None:
-        with patch("equity_lake.core.config.load_settings") as mock_load:
-            mock_settings = MagicMock()
-            mock_settings.model_dump.return_value = {"project": {"name": "test"}}
-            mock_load.return_value = mock_settings
-            result = runner.invoke(app, ["config", "show"])
-            assert result.exit_code == 0
 
-    def test_config_validate_outputs_valid(self) -> None:
-        with patch("equity_lake.config.validators.validate_tickers", return_value=[]):
-            result = runner.invoke(app, ["config", "validate"])
-        assert result.exit_code == 0
-        assert "passed" in result.stdout.lower()
+class TestIngestOutcomeContract:
+    """The exit code mirrors the per-market outcome, proven with real runs rather than stub outcomes."""
 
-    def test_config_validate_all_validates_signals(self) -> None:
-        with (
-            patch("equity_lake.config.validators.validate_tickers", return_value=[]),
-            patch("equity_lake.config.validators.validate_watchlist", return_value=[]),
-            patch("equity_lake.config.validators.validate_signals", return_value=["boom"]),
-        ):
-            result = runner.invoke(app, ["config", "validate", "--all"])
+    def test_required_market_with_no_vendor_data_exits_nonzero(self, lake_roots: Path) -> None:
+        """A required price market that fetched nothing fails the command and writes nothing."""
+        with patch("yfinance.download", return_value=pd.DataFrame()):
+            result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "us_equity", "--tickers", "AAPL"])
+
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 1, out
+        assert "us_equity: no_data" in out
+        assert "Ingestion failed for required markets: us_equity" in out
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+    def test_a_closed_exchange_date_is_a_planned_skip(self, lake_roots: Path) -> None:
+        """W03/D04: 2024-11-28 is Thanksgiving, so us_equity is ``not_scheduled`` and exits 0."""
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            result = runner.invoke(app, ["ingest", "--date", "2024-11-28", "--markets", "us_equity"])
+
+        assert result.exit_code == 0, result.stdout
+        assert "us_equity: not_scheduled" in strip_ansi(result.stdout)
+        assert calls == [], "a closed exchange must not be queried"
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+    def test_optional_enrichment_failure_stays_a_warning(self, lake_roots: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A failed enrichment dataset degrades; the same failure in a required price market exits 1."""
+        monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+
+        result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--markets", "us_news"])
+
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "us_news: failed" in out
+
+
+class TestFinnhubCommands:
+    @pytest.mark.parametrize("command", ["news", "sentiment"], ids=["news", "sentiment"])
+    def test_requires_an_api_key_from_the_environment(self, command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The key is env-only (``--api-key`` is FORBIDDEN help-wise): without it the command refuses."""
+        monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+
+        result = runner.invoke(app, [command])
+
         assert result.exit_code == 1
-        assert "boom" in result.stdout
+        assert "FINNHUB_API_KEY not set" in strip_ansi(result.stdout)
 
-    def test_pipeline_command_exits_nonzero_on_stage_failure(self) -> None:
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value={"features": {"success": False, "error": "boom"}}):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-            assert result.exit_code == 1
 
-    def test_pipeline_command_exits_zero_on_stage_success(self) -> None:
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={"ingestion": {"us_equity": True}, "features": {"success": True, "rows": 1}, "ml": {"success": True, "results": {}}},
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-            assert result.exit_code == 0
+class TestConfigCommand:
+    def test_config_show_prints_the_loaded_settings(self) -> None:
+        """The command really loads and dumps the settings model (redacted, not a stub's payload)."""
+        result = runner.invoke(app, ["config", "show"])
 
-    def test_pipeline_command_exits_zero_for_dry_run(self) -> None:
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={
-                "ingestion": {"success": True, "skipped": True, "reason": "dry_run"},
-                "features": {"success": True, "skipped": True, "reason": "dry_run"},
-                "ml": {"success": True, "skipped": True, "reason": "dry_run"},
+        assert result.exit_code == 0, result.stdout
+        payload = json.loads(result.stdout)
+        assert {"project", "ingestion", "monitoring"} <= set(payload)
+
+    def test_config_validate_defaults_to_the_ticker_file(self) -> None:
+        """Default scope is tickers.yaml only; the other YAML files are opt-in."""
+        result = runner.invoke(app, ["config", "validate"])
+
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "Validating config/tickers.yaml" in out
+        assert "signals.yaml" not in out
+        assert "watchlist.yaml" not in out
+
+    def test_config_validate_all_covers_every_selected_file_and_the_settings(self, tmp_path: Path) -> None:
+        """``--all`` widens the scope from tickers.yaml to every YAML file plus Settings."""
+        tickers = tmp_path / "tickers.yaml"
+        tickers.write_text(VALID_TICKERS_YAML)
+
+        result = runner.invoke(app, ["config", "validate", "--tickers", str(tickers), "--all"])
+
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        for name in ("watchlist.yaml", "signals.yaml", "rss_feeds.yaml", "social_sources.yaml"):
+            assert f"Validating config/{name}" in out
+        assert "Validating Settings" in out
+
+    def test_config_validate_reports_a_selected_file_that_fails(self, tmp_path: Path) -> None:
+        """An explicitly selected YAML that fails its own model exits 1 naming the failure."""
+        tickers = tmp_path / "tickers.yaml"
+        tickers.write_text(VALID_TICKERS_YAML)
+        signals = tmp_path / "signals.yaml"
+        signals.write_text("sentiment: not-a-mapping\n")
+
+        result = runner.invoke(app, ["config", "validate", "--tickers", str(tickers), "--signals", str(signals)])
+
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 1, out
+        assert "Invalid signals config" in out
+        assert "Validation FAILED" in out
+
+
+PIPELINE_EXIT_CASES = [
+    pytest.param(
+        {
+            "scope": {"tickers": ["AAPL"]},
+            "ingestion": {"success": True, "partial": False, "optional_failures": []},
+            "features": {"success": True, "coverage": {"requested": ["AAPL"], "produced": ["AAPL"], "missing": {}}},
+            "ml": {"success": True, "results": {}},
+        },
+        0,
+        id="full-success",
+    ),
+    pytest.param({"features": {"success": False, "error": "boom"}}, 1, id="required-stage-failure"),
+    pytest.param(
+        {
+            "scope": {"tickers": ["AAPL", "MSFT"]},
+            "ingestion": {"success": True, "partial": False, "optional_failures": []},
+            "features": {
+                "success": False,
+                "coverage": {"requested": ["AAPL", "MSFT"], "produced": ["AAPL"], "missing": {"MSFT": "insufficient_history"}},
+                "error": "missing requested ticker coverage: MSFT=insufficient_history",
             },
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--dry-run"])
-        assert result.exit_code == 0
+            "ml": {"success": False, "skipped": True, "reason": "feature stage failed"},
+        },
+        1,
+        id="coverage-failure",
+    ),
+    pytest.param(
+        {
+            "scope": {"tickers": ["AAPL"]},
+            "ingestion": {"success": True, "skipped": True, "reason": "dry_run"},
+            "features": {"success": True, "skipped": True, "reason": "dry_run"},
+            "ml": {"success": True, "skipped": True, "reason": "dry_run"},
+        },
+        0,
+        id="dry-run-planned-skips",
+    ),
+    pytest.param(
+        {
+            "scope": {"tickers": ["AAPL"]},
+            "ingestion": {"success": True, "skipped": True, "reason": "skip_ingestion"},
+            "features": {"success": True, "skipped": True, "reason": "skip_features"},
+            "ml": {"success": True, "skipped": True, "reason": "skip_ml"},
+        },
+        0,
+        id="explicit-skips",
+    ),
+    pytest.param(
+        {
+            "ingestion": {"success": True, "partial": True, "optional_failures": ["us_news"]},
+            "features": {"success": True, "rows": 1},
+            "ml": {"success": True, "results": {}},
+        },
+        0,
+        id="optional-enrichment-degradation",
+    ),
+    pytest.param(
+        {
+            "ingestion": {"success": True, "bronze_to_silver": {"success": False, "reason": "optional enrichment failed"}},
+            "features": {"success": True, "rows": 1},
+            "ml": {"success": True, "results": {}},
+        },
+        0,
+        id="nested-bronze-to-silver-failure",
+    ),
+    pytest.param(
+        {
+            "ingestion": {"success": True, "sec_to_silver": {"success": False, "reason": "optional enrichment failed"}},
+            "features": {"success": True, "rows": 1},
+            "ml": {"success": True, "results": {}},
+        },
+        0,
+        id="nested-sec-to-silver-failure",
+    ),
+    pytest.param(
+        {"features": {"success": True, "rows": 1}, "ml": {"success": False, "skipped": True, "reason": "feature stage failed"}},
+        0,
+        id="ml-skip-does-not-independently-fail",
+    ),
+    pytest.param(
+        {
+            "ingestion": {"success": True, "not_scheduled": ["us_equity"], "required_failures": []},
+            "features": {"success": True, "skipped": True, "reason": "not_scheduled_scope"},
+            "ml": {"success": True, "skipped": True, "reason": "not_scheduled_scope"},
+        },
+        0,
+        id="not-scheduled-scope",
+    ),
+    pytest.param(
+        {
+            "ingestion": {"success": False, "not_scheduled": [], "required_failures": ["us_equity"]},
+            "features": {"success": False, "reason": "required price source failed"},
+            "ml": {"success": False, "skipped": True, "reason": "feature stage failed"},
+        },
+        1,
+        id="required-failure",
+    ),
+    pytest.param(
+        {
+            "scope": {"tickers": [], "enrichment_only": True},
+            "ingestion": {"success": True},
+            "features": {"success": True, "skipped": True, "reason": "enrichment_only_no_price_scope"},
+            "ml": {"success": True, "skipped": True, "reason": "enrichment_only_no_price_scope"},
+        },
+        0,
+        id="enrichment-only-planned-skip",
+    ),
+]
 
-    def test_pipeline_command_exits_zero_for_optional_degradation(self) -> None:
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={
-                "ingestion": {"success": True, "partial": True, "optional_failures": ["us_news"]},
-                "features": {"success": True, "rows": 1},
-                "ml": {"success": True, "results": {}},
-            },
-        ):
+
+class TestPipelineExitContract:
+    """The operator-facing exit code for each stage-result shape the pipeline returns.
+
+    Class (c): a real ``equity pipeline`` run needs vendor data and trains models, so the
+    seam is stubbed. The result shapes themselves are produced and proven in
+    ``tests/integration/test_pipeline_orchestrator.py`` and ``tests/unit/test_pipeline_contract.py``;
+    only the CLI's decision over them is pinned here (W02/W03/D02/F07 contracts).
+    """
+
+    @pytest.mark.parametrize(("results", "expected"), PIPELINE_EXIT_CASES)
+    def test_exit_code_mirrors_required_stage_failures(self, results: dict[str, Any], expected: int) -> None:
+        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results):
             result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-        assert result.exit_code == 0
 
-    def test_pipeline_command_exits_zero_for_bronze_to_silver_failure(self) -> None:
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={
-                "ingestion": {
-                    "success": True,
-                    "bronze_to_silver": {"success": False, "reason": "optional enrichment failed"},
-                },
-                "features": {"success": True, "rows": 1},
-                "ml": {"success": True, "results": {}},
-            },
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-        assert result.exit_code == 0
+        assert result.exit_code == expected, result.stdout
 
-    def test_pipeline_command_exits_zero_for_sec_to_silver_failure(self) -> None:
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={
-                "ingestion": {
-                    "success": True,
-                    "sec_to_silver": {"success": False, "reason": "optional enrichment failed"},
-                },
-                "features": {"success": True, "rows": 1},
-                "ml": {"success": True, "results": {}},
-            },
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-        assert result.exit_code == 0
 
-    def test_pipeline_command_ml_skip_reason_does_not_independently_fail(self) -> None:
-        """An ml stage skipped because features failed must not independently trigger non-zero."""
-        with patch(
-            "equity_lake.pipeline.execute_eod_pipeline",
-            return_value={
-                "features": {"success": True, "rows": 1},
-                "ml": {"success": False, "skipped": True, "reason": "feature stage failed"},
-            },
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01"])
-        assert result.exit_code == 0
+class TestPipelineScopeRefusals:
+    """W02/F06 (D02): ``--tickers ''`` is an explicit empty scope, not 'all'."""
 
-    def test_news_command_requires_api_key(self) -> None:
-        with patch.dict("os.environ", {}, clear=True):
-            result = runner.invoke(app, ["news"])
-            assert result.exit_code == 1
+    @pytest.mark.parametrize("tickers", ["", ", ,"], ids=["empty", "comma-only"])
+    def test_an_explicitly_empty_ticker_scope_is_refused(self, lake_roots: Path, tickers: str) -> None:
+        result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--tickers", tickers])
 
-    def test_sentiment_command_requires_api_key(self) -> None:
-        with patch.dict("os.environ", {}, clear=True):
-            result = runner.invoke(app, ["sentiment"])
-            assert result.exit_code == 1
+        assert result.exit_code == 1
+        assert "empty scope" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
 
+
+class TestPipelineSaveResults:
+    """The results artifact contract: ``LOGS_DIR/pipeline_results_<date>.json``.
+
+    Class (c) seam (see :class:`TestPipelineExitContract`); ``LOGS_DIR`` is a filesystem
+    root, so it is redirected rather than faked. The stage-payload shapes this artifact
+    carries are produced and proven in the default run by
+    ``tests/unit/test_pipeline_contract.py``; what is pinned here is the CLI's own
+    serialisation of them, and the refusal to write the artifact under ``--dry-run``.
+    """
+
+    @staticmethod
+    def _run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> Result:
+        monkeypatch.setattr("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path)
+        results = {
+            "scope": {"tickers": ["AAPL"]},
+            "ingestion": {"success": True, "partial": False, "optional_failures": []},
+            "features": {"success": True, "coverage": {"requested": ["AAPL"], "produced": ["AAPL"], "missing": {}}},
+            "ml": {"success": True, "results": {}},
+        }
+        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results):
+            return runner.invoke(app, ["pipeline", "--date", "2024-01-01", *args])
+
+    def test_dry_run_save_results_persists_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """W02/F25: --save-results under --dry-run must persist nothing, not even the JSON."""
+        result = self._run(tmp_path, monkeypatch, "--dry-run", "--save-results")
+
+        assert result.exit_code == 0, result.stdout
+        assert "skipped" in result.stdout.lower()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_real_run_round_trips_the_stage_payload(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The saved JSON is what dashboard/exporter.py reads: a real file, read back from disk."""
+        result = self._run(tmp_path, monkeypatch, "--save-results")
+
+        assert result.exit_code == 0, result.stdout
+        saved = tmp_path / "pipeline_results_2024-01-01.json"
+        assert saved.exists(), "a non-dry run with --save-results must write the results artifact"
+        payload = json.loads(saved.read_text())
+        # The W02 fields survive the round trip for the dashboard exporter.
+        assert payload["scope"]["tickers"] == ["AAPL"]
+        assert payload["features"]["coverage"]["produced"] == ["AAPL"]
+
+
+class TestPerMarketDateResolution:
+    """ADR-0010 Decision 5: single-market runs resolve the run date on that market's calendar.
+
+    The calendar and the clock are faked (deterministic session sets, no
+    exchange_calendars holiday drift): XSHG is closed Oct 1-8 (Golden Week), XNYS trades
+    throughout. The resolved date is observed through the CLI's own artifact name — the
+    ``pipeline_results_<date>.json`` it saves — instead of the stubbed seam's kwargs.
+    ``execute_eod_pipeline`` stays stubbed because a real run is class (c). Date
+    resolution itself is covered in the default run by ``tests/unit/test_calendar.py``
+    (``resolve_trading_date`` calendar fallbacks and market-alias resolution); this test
+    pins only that the CLI picks the run date on the requested market's calendar.
+    """
+
+    CN_SESSIONS = frozenset({date(2026, 9, 30), date(2026, 10, 9)})
+    US_SESSIONS = frozenset({date(2026, 9, 30)} | {date(2026, 10, day) for day in range(1, 10)})
+
+    @pytest.fixture(autouse=True)
+    def _fixed_calendar(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from equity_lake.core.paths import canonical_market
+
+        def fake_is_trading_day(market: str, day: date) -> bool:
+            sessions = self.CN_SESSIONS if canonical_market(market) == "cn_ashare" else self.US_SESSIONS
+            return day in sessions
+
+        class _FixedToday(date):
+            @classmethod
+            def today(cls) -> Self:
+                return cls(2026, 10, 9)
+
+        monkeypatch.setattr("equity_lake.core.calendar.is_trading_day", fake_is_trading_day)
+        monkeypatch.setattr("equity_lake.core.dates.date", _FixedToday)
+
+    @pytest.mark.parametrize(
+        ("markets", "expected"),
+        [("cn_ashare", date(2026, 9, 30)), ("cn", date(2026, 9, 30)), ("us,cn", date(2026, 10, 8))],
+        ids=["cn-long-key", "cn-short-alias", "multi-market-us-fallback"],
+    )
+    def test_the_run_date_follows_the_market_calendar(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markets: str, expected: date) -> None:
+        monkeypatch.setattr("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path)
+        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value={"features": {"success": True}}):
+            result = runner.invoke(app, ["pipeline", "--markets", markets, "--save-results"])
+
+        assert result.exit_code == 0, result.stdout
+        saved = sorted(path.name for path in tmp_path.glob("pipeline_results_*.json"))
+        assert saved == [f"pipeline_results_{expected.isoformat()}.json"]
+
+
+class TestSyncCommand:
     def test_sync_iterates_all_equity_markets(self) -> None:
         """Regression test (P0): sync must pull a distinct remote path per market.
 
-        Verifies S3Syncer is instantiated once per equity market (us, cn,
-        hk_sg, jpx, krx), each with a per-market source URL that mirrors the
-        canonical local medallion target_dir. Previously every market received
-        the same bucket root, replicating one remote tree into every local dir.
+        Verifies one S3Syncer per equity market (us, cn, hk_sg, jpx, krx), each with a
+        per-market source URL that mirrors the canonical local medallion target_dir.
+        Previously every market received the same bucket root, replicating one remote
+        tree into every local dir. ``S3Syncer`` is the vendor client (it shells out to
+        s5cmd/aws), so it is the boundary that is substituted; the expected local dirs
+        and remote URLs are derived from the registry, not from the stand-in.
         """
         instances = []
 
@@ -545,959 +700,394 @@ class TestNativeCommands:
             str(LAKE_DIR / "01_bronze/market_data/jpx_equity"),
             str(LAKE_DIR / "01_bronze/market_data/krx_equity"),
         }
-        synced_dirs = {str(i.target_dir) for i in instances}
+        synced_dirs = {str(instance.target_dir) for instance in instances}
         assert synced_dirs == expected_dirs
 
         # Each market's remote source must mirror its local target's medallion
-        # suffix (the part under the canonical lake root), and every source must
-        # be distinct.
-        synced_sources = {i.bucket for i in instances}
+        # suffix, and every source must be distinct.
+        synced_sources = {instance.bucket for instance in instances}
         assert len(synced_sources) == 5  # no single bucket root reused
         for instance in instances:
             medallion_suffix = str(instance.target_dir).removeprefix(f"{LAKE_DIR}/")
             assert instance.bucket == f"s3://test-bucket/{medallion_suffix}"
 
-    def test_delta_vacuum_resolves_canonical_medallion_paths(self) -> None:
-        """Regression test (P0): delta-vacuum must resolve dataset ids to canonical paths.
 
-        Without resolution, ``vacuum_delta("us_equity")`` targeted
-        ``data/lake/us_equity`` while runtime data lives at
-        ``data/lake/01_bronze/market_data/us_equity``.
-        """
-        with patch("equity_lake.storage.delta.vacuum_delta", return_value=[]) as mock_vacuum:
-            result = runner.invoke(app, ["delta-vacuum", "--markets", "us", "--dry-run"])
-
-        assert result.exit_code == 0
-        mock_vacuum.assert_called_once_with(
-            "01_bronze/market_data/us_equity",
-            retention_hours=168,
-            dry_run=True,
-        )
-
-    def test_delta_vacuum_no_dry_run_negation_parses_and_executes(self) -> None:
-        """--dry-run defaults ON; the --no-dry-run negation must parse so the command can execute for real.
+class TestDeltaVacuum:
+    def test_no_dry_run_negation_parses_and_removes_the_stale_file(self, lake_roots: Path) -> None:
+        """--dry-run defaults ON; the --no-dry-run negation must parse so the command can execute.
 
         Regression: ``typer.Option("--dry-run", ...)`` with default True registers no
         ``--no-dry-run`` flag, so delta-vacuum could never run except as a preview.
-        """
-        with patch("equity_lake.storage.delta.vacuum_delta", return_value=["stale.parquet"]) as mock_vacuum:
-            result = runner.invoke(app, ["delta-vacuum", "--markets", "us", "--no-dry-run"])
 
-        assert result.exit_code == 0, result.output
-        assert mock_vacuum.call_args.kwargs["dry_run"] is False
-        assert "removed 1 stale files" in result.output
+        The stale file is real: a second write in ``overwrite`` mode drops the first
+        file from the log, and the table's own retention is set to zero so vacuum may
+        act on it. The preview must leave it alone; the executing run must delete it and
+        keep the referenced file.
+        """
+        table = lake_roots / "01_bronze" / "market_data" / "us_equity"
+        write_deltalake(
+            str(table),
+            pl.DataFrame({"ticker": ["AAPL"], "date": [date(2024, 1, 2)]}).to_arrow(),
+            mode="append",
+            configuration={"delta.deletedFileRetentionDuration": "interval 0 hours"},
+        )
+        stale = sorted(table.glob("*.parquet"))[0]
+        write_deltalake(str(table), pl.DataFrame({"ticker": ["MSFT"], "date": [date(2024, 1, 3)]}).to_arrow(), mode="overwrite")
+        live = [path for path in table.glob("*.parquet") if path != stale]
+        assert len(live) == 1, "the overwrite must leave exactly one stale and one live file"
+        live_path = live[0]
+
+        preview = runner.invoke(app, ["delta-vacuum", "--markets", "us", "--retention-hours", "0"])
+        assert preview.exit_code == 0, preview.stdout
+        assert "would remove 1 stale files" in preview.stdout
+        assert "Dry run" in preview.stdout
+        assert stale.exists(), "the preview run deleted a file"
+
+        executed = runner.invoke(app, ["delta-vacuum", "--markets", "us", "--retention-hours", "0", "--no-dry-run"])
+        assert executed.exit_code == 0, executed.stdout
+        assert "removed 1 stale files" in executed.stdout
+        assert not stale.exists(), "the stale file survived --no-dry-run"
+        assert live_path.exists(), "vacuum removed a file the log still references"
 
         # The help text must advertise the negation.
         help_result = runner.invoke(app, ["delta-vacuum", "--help"])
         assert help_result.exit_code == 0
         assert "--no-dry-run" in strip_ansi(help_result.stdout)
 
-    def test_delta_compact_resolves_canonical_medallion_paths(self) -> None:
-        """Regression test (P0): delta-compact must resolve dataset ids to canonical paths."""
-        with patch("equity_lake.storage.delta.compact_delta", return_value={}) as mock_compact:
-            result = runner.invoke(app, ["delta-compact", "--markets", "us_equity"])
 
-        assert result.exit_code == 0
-        mock_compact.assert_called_once_with("01_bronze/market_data/us_equity")
+class TestForecastRendering:
+    """Class (c): training needs a model and feature history, so the forecaster is substituted.
 
-    def test_delta_migrate_resolves_canonical_medallion_paths(self) -> None:
-        """Regression test (P0): delta-migrate must resolve dataset ids to canonical paths."""
-        with patch("equity_lake.storage.delta.migrate_parquet_to_delta", return_value=True) as mock_migrate:
-            result = runner.invoke(app, ["delta-migrate", "--markets", "us", "--dry-run"])
+    Real training is covered in ``tests/unit/test_price_forecasting.py``; the summary
+    construction and the legacy formatter's metric lines in
+    ``tests/unit/test_ml_training_summary.py``. What is pinned here is only the rendering
+    these two commands own (the barrier block, and ``ml train``'s own summary renderer).
+    """
 
-        assert result.exit_code == 0
-        mock_migrate.assert_called_once_with("01_bronze/market_data/us_equity", dry_run=True)
-
-    def test_delta_command_accepts_full_medallion_path(self) -> None:
-        """Full medallion paths pass through unchanged (no double-resolution)."""
-        with patch("equity_lake.storage.delta.compact_delta", return_value={}) as mock_compact:
+    def test_forecast_train_renders_the_barrier_settings(self) -> None:
+        summary = {
+            "ticker": "AAPL",
+            "trained_on": "2024-02-01",
+            "model_mode": "v2_meta_label",
+            "status": "trained",
+            "train_rows": 50,
+            "validation_rows": 10,
+            "validation_fold_count": 2,
+            "validation_status": "verified",
+            "validation_unavailable_reason": None,
+            "mean_accuracy": 0.61,
+            "mean_precision": 0.58,
+            "mean_recall": 0.63,
+            "barrier_settings": {"vertical_barrier_days": 5, "pt_mult": 1.5, "sl_mult": 1.0, "meta_label_threshold": 0.55},
+        }
+        with patch("equity_lake.ml.forecasting.PriceForecaster", _fake_forecaster(summary=summary)):
             result = runner.invoke(
                 app,
-                ["delta-compact", "--markets", "01_bronze/market_data/us_equity"],
+                ["forecast", "--mode", "train", "--ticker", "AAPL", "--start", "2024-01-01", "--end", "2024-02-01", "--model-mode", "v2_meta_label"],
             )
 
-        assert result.exit_code == 0
-        mock_compact.assert_called_once_with("01_bronze/market_data/us_equity")
-
-    def test_forecast_train_prints_training_summary(self) -> None:
-        class FakeForecaster:
-            def __init__(
-                self,
-                model_dir: str | None = None,
-                model_mode: str = "v1_direction",
-                candidate_strategies: list[dict[str, Any]] | None = None,
-            ) -> None:
-                self.model_dir = model_dir
-                self.model_mode = model_mode
-                assert candidate_strategies
-
-            def train_model(self, ticker: str, start_date: date, end_date: date, tune_hyperparams: bool = False, validate: bool = True) -> None:
-                assert ticker == "AAPL"
-                assert start_date == date(2024, 1, 1)
-                assert end_date == date(2024, 2, 1)
-                assert validate is True
-
-            def last_training_summary(self) -> dict[str, Any]:
-                return {
-                    "ticker": "AAPL",
-                    "trained_on": "2024-02-01",
-                    "model_mode": "v2_meta_label",
-                    "status": "trained",
-                    "train_rows": 50,
-                    "validation_rows": 10,
-                    "validation_fold_count": 2,
-                    "validation_status": "verified",
-                    "validation_unavailable_reason": None,
-                    "mean_accuracy": 0.61,
-                    "mean_precision": 0.58,
-                    "mean_recall": 0.63,
-                    "barrier_settings": {
-                        "vertical_barrier_days": 5,
-                        "pt_mult": 1.5,
-                        "sl_mult": 1.0,
-                        "meta_label_threshold": 0.55,
-                    },
-                }
-
-            def close(self) -> None:
-                return None
-
-        with patch("equity_lake.ml.forecasting.PriceForecaster", FakeForecaster):
-            result = runner.invoke(
-                app,
-                [
-                    "forecast",
-                    "--mode",
-                    "train",
-                    "--ticker",
-                    "AAPL",
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--model-mode",
-                    "v2_meta_label",
-                ],
-            )
-
-        assert result.exit_code == 0
-        assert "Forecast training complete for AAPL" in result.stdout
-        assert "Mean accuracy: 0.610" in result.stdout
-        assert "Meta-label threshold: 0.55" in result.stdout
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "Forecast training complete for AAPL" in out
+        # The barrier block is the part no other test renders (0.55 and 1.50 are formats, not echoes).
+        assert "Barrier days: 5" in out
+        assert "PT multiplier: 1.50" in out
+        assert "Meta-label threshold: 0.55" in out
 
     def test_ml_train_unavailable_validation_omits_metrics(self) -> None:
-        """R3: a trained-but-unvalidated summary prints no fake ``acc=0.000``."""
+        """R3: a trained-but-unvalidated summary prints no fake ``acc=0.000``.
 
-        class FakeForecaster:
-            def __init__(
-                self,
-                model_dir: str | None = None,
-                model_mode: str = "v1_direction",
-                backend: str = "xgboost",
-                candidate_strategies: list[dict[str, Any]] | None = None,
-            ) -> None:
-                self.model_dir = model_dir
-                self.model_mode = model_mode
-                assert backend == "xgboost"
-                assert candidate_strategies
+        ``tests/unit/test_ml_training_summary.py`` pins the same contract for the legacy
+        ``forecast`` formatter and for the summary construction; ``ml train`` has its own
+        inline renderer, which is only reachable here.
+        """
+        summary = {
+            "ticker": "AAPL",
+            "trained_on": "2024-02-01",
+            "model_mode": "v1_direction",
+            "model_file": "AAPL_xgboost_2024-02-01.pkl",
+            "status": "trained",
+            "train_rows": 40,
+            "validation_rows": 10,
+            "validation_fold_count": 0,
+            "validation_status": "unavailable",
+            "validation_unavailable_reason": "no purged walk-forward fold fits in 60 labelled rows",
+        }
+        with patch("equity_lake.ml.forecasting.PriceForecaster", _fake_forecaster(summary=summary)):
+            result = runner.invoke(app, ["ml", "train", "--ticker", "AAPL", "--start", "2024-01-01", "--end", "2024-02-01"])
 
-            def train_model(self, ticker: str, start_date: date, end_date: date, tune_hyperparams: bool = False, validate: bool = True) -> None:
-                assert ticker == "AAPL"
-                assert validate is True
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "status: trained" in out
+        assert "acc=" not in out
+        assert "folds=" not in out
+        assert "validation: unavailable (no purged walk-forward fold fits in 60 labelled rows)" in out
 
-            def last_training_summary(self) -> dict[str, Any]:
-                return {
-                    "ticker": "AAPL",
-                    "trained_on": "2024-02-01",
-                    "model_mode": "v1_direction",
-                    "model_file": "AAPL_xgboost_2024-02-01.pkl",
-                    "status": "trained",
-                    "train_rows": 40,
-                    "validation_rows": 10,
-                    "validation_fold_count": 0,
-                    "validation_status": "unavailable",
-                    "validation_unavailable_reason": "no purged walk-forward fold fits in 60 labelled rows",
-                }
+    def test_forecast_predict_reports_not_persisted_and_writes_nothing(self, lake_roots: Path) -> None:
+        """R3: ``forecast --mode predict`` prints, but never persists predictions.
 
-            def close(self) -> None:
-                return None
-
-        with patch("equity_lake.ml.forecasting.PriceForecaster", FakeForecaster):
-            result = runner.invoke(
-                app,
-                ["ml", "train", "--ticker", "AAPL", "--start", "2024-01-01", "--end", "2024-02-01"],
-            )
-
-        assert result.exit_code == 0, result.output
-        assert "status: trained" in result.stdout
-        assert "acc=" not in result.stdout
-        assert "folds=" not in result.stdout
-        assert "validation: unavailable (no purged walk-forward fold fits in 60 labelled rows)" in result.stdout
-
-    def test_forecast_predict_reports_not_persisted_and_writes_nothing(self) -> None:
-        """R3: ``forecast --mode predict`` prints, but never persists predictions."""
-        import pyarrow.parquet as pq
-
-        from equity_lake.core.paths import PLATINUM_DIR
-
-        predictions_dir = PLATINUM_DIR / "predictions"
-
-        def _prediction_row_count() -> int:
-            if not predictions_dir.exists():
-                return 0
-            return sum(pq.ParquetFile(path).metadata.num_rows for path in predictions_dir.rglob("*.parquet"))
-
-        class FakeForecaster:
-            def __init__(
-                self,
-                model_dir: str | None = None,
-                model_mode: str = "v1_direction",
-                candidate_strategies: list[dict[str, Any]] | None = None,
-            ) -> None:
-                assert candidate_strategies
-
-            def predict(self, ticker: str, prediction_date: date) -> dict[str, Any]:
-                assert ticker == "AAPL"
-                assert prediction_date == date(2024, 2, 1)
-                return {
-                    "market": "us_equity",
-                    "mic": "XNAS",
-                    "symbol": "AAPL",
-                    "ticker": "AAPL",
-                    "date": str(prediction_date),
-                    "prediction": 1,
-                    "probability": 0.7,
-                    "model_mode": "v1_direction",
-                    "model_version": "AAPL_xgboost_2024-01-31",
-                }
-
-            def close(self) -> None:
-                return None
-
-        before = _prediction_row_count()
-        with patch("equity_lake.ml.forecasting.PriceForecaster", FakeForecaster):
+        The lake root is redirected, so a persisting predict would land its rows in the
+        temporary root instead of the developer's real ``04_platinum``.
+        """
+        prediction = {
+            "market": "us_equity",
+            "mic": "XNAS",
+            "symbol": "AAPL",
+            "prediction": 1,
+            "probability": 0.7,
+            "model_mode": "v1_direction",
+            "model_version": "AAPL_xgboost_2024-01-31",
+        }
+        with patch("equity_lake.ml.forecasting.PriceForecaster", _fake_forecaster(prediction=prediction)):
             result = runner.invoke(app, ["forecast", "--mode", "predict", "--ticker", "AAPL", "--date", "2024-02-01"])
 
         assert result.exit_code == 0, result.output
         payload = json.loads(result.stdout)
+        assert payload["ticker"] == "AAPL"
+        assert payload["date"] == "2024-02-01"
         assert payload["persisted"] is False
         assert "equity pipeline" in result.stderr
-        assert _prediction_row_count() == before
-
-
-class TestIngestIdentityResolution:
-    """`ingest` must resolve vendor rows to an identity, like `backfill` already did.
-
-    yfinance supplies no MIC/exchange, so the source adapter resolves it from the exact
-    current ticker config (`identity_provenance=current_ticker_config`). A CLI that passed
-    no config raised ``LegacyIdentityUnavailableError`` for every `us_equity` row.
-    """
-
-    def test_ingest_threads_the_current_ticker_config(self) -> None:
-        """Falsified by: omitting ``ticker_config``, which makes every us_equity row fail."""
-        from pathlib import Path as _Path
-
-        from equity_lake.core.config import TickerConfig, get_settings
-
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.WRITTEN)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes) as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--dry-run", "--markets", "us_equity"])
-
-        assert result.exit_code == 0, result.stdout
-        config = mock_ingest.call_args.kwargs["ticker_config"]
-        assert isinstance(config, TickerConfig)
-        assert config.config_path == _Path(get_settings().ingestion.ticker_config_path)
-
-    def test_ingest_still_passes_an_explicit_ticker_scope_through(self) -> None:
-        """The config must not narrow or replace an explicit ``--tickers`` scope."""
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.WRITTEN)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes) as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-02", "--dry-run", "--markets", "us_equity", "--tickers", "AAPL"])
-
-        assert result.exit_code == 0, result.stdout
-        assert mock_ingest.call_args.kwargs["explicit_tickers"] == ["AAPL"]
-        assert mock_ingest.call_args.kwargs["ticker_config"] is not None
-
-    def test_the_config_resolves_a_vendor_row_without_a_provider_mic(self) -> None:
-        """End of the thread: with a config, a MIC-less vendor row identifies itself.
-
-        Falsified by: any change that drops the config before the adapter, which makes
-        this raise ``LegacyIdentityUnavailableError`` instead of resolving XNAS.
-        """
-        from pathlib import Path as _Path
-
-        from equity_lake.core.config import TickerConfig, get_settings
-        from equity_lake.sources.us import USEquityFetcher
-
-        config = TickerConfig(config_path=_Path(get_settings().ingestion.ticker_config_path))
-        fetcher = USEquityFetcher(tickers=["AAPL"], ticker_config=config, retry_attempts=1, retry_delay=0.0)
-        provider = pl.DataFrame(
-            {
-                "ticker": ["AAPL"],
-                "date": [date(2024, 1, 2)],
-                "open": [10.0],
-                "high": [11.0],
-                "low": [9.0],
-                "close": [10.0],
-                "volume": [100],
-                "market": ["us_equity"],
-            }
-        )
-        identified = fetcher._attach_source_identity(provider)
-        assert identified.select("mic", "identity_provenance").rows() == [("XNAS", "current_ticker_config")]
-
-
-class TestBackfillScope:
-    """A landing run must be expressible as an explicit ticker/date scope."""
-
-    @staticmethod
-    def _result() -> object:
-        from equity_lake.ingestion.backfill import BackfillResult
-
-        return BackfillResult(
-            start_date=date(2024, 1, 2),
-            end_date=date(2024, 12, 31),
-            markets=("us_equity",),
-            instruments=("AAA",),
-            authorized=True,
-            trading_dates=0,
-            market_date_attempts=0,
-            succeeded=0,
-            failed=0,
-            dates_recovered=0,
-            per_market={"us_equity": 0},
-        )
-
-    def test_backfill_help_documents_tickers(self) -> None:
-        """The scoped-landing flag is discoverable (AGENTS.md CLI change matrix)."""
-        result = runner.invoke(app, ["backfill", "--help"])
-        assert result.exit_code == 0
-        assert "--tickers" in strip_ansi(result.stdout)
-
-    def test_backfill_threads_the_explicit_ticker_scope(self) -> None:
-        """``--tickers`` reaches ``backfill_date_range``, deduplicated and ordered.
-
-        Falsified by: accepting the flag but never passing it on, which would silently
-        backfill the whole configured universe instead of the authorized list.
-        """
-        with patch("equity_lake.ingestion.backfill.backfill_date_range", return_value=self._result()) as mock_backfill:
-            result = runner.invoke(
-                app,
-                ["backfill", "--start", "2024-01-02", "--end", "2024-12-31", "--markets", "us_equity", "--tickers", "AAA,BBB,AAA"],
-            )
-        assert result.exit_code == 0, result.stdout
-        assert mock_backfill.call_args.kwargs["explicit_tickers"] == ["AAA", "BBB"]
-
-    def test_backfill_without_tickers_keeps_the_configured_scope(self) -> None:
-        """Omitting the flag must not narrow or invent a scope."""
-        with patch("equity_lake.ingestion.backfill.backfill_date_range", return_value=self._result()) as mock_backfill:
-            result = runner.invoke(app, ["backfill", "--start", "2024-01-02", "--end", "2024-12-31", "--markets", "us_equity"])
-        assert result.exit_code == 0, result.stdout
-        assert mock_backfill.call_args.kwargs["explicit_tickers"] is None
-
-    def test_backfill_rejects_an_explicitly_empty_ticker_scope(self) -> None:
-        """An empty explicit scope is refused, never broadened (mirrors ``ingest``)."""
-        with patch("equity_lake.ingestion.backfill.backfill_date_range") as mock_backfill:
-            result = runner.invoke(app, ["backfill", "--start", "2024-01-02", "--markets", "us_equity", "--tickers", ""])
-        assert result.exit_code == 1
-        assert "empty scope" in result.stdout
-        mock_backfill.assert_not_called()
-
-
-class TestIngestFailureContract:
-    def test_ingest_exits_nonzero_on_required_market_failure(self) -> None:
-        """Mirror of the pipeline command: required price markets failing exit 1."""
-        outcomes = {
-            "us_equity": SourceOutcome(SourceStatus.FAILED, error="boom"),
-            "cn_ashare": SourceOutcome(SourceStatus.WRITTEN),
-        }
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes):
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--markets", "us,cn"])
-        assert result.exit_code == 1
-        assert "us_equity: failed (boom)" in result.stdout
-        assert "Ingestion failed for required markets: us_equity" in result.stdout
-
-    def test_ingest_exits_zero_when_required_markets_skip_existing(self) -> None:
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.SKIPPED_EXISTING)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes):
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--markets", "us"])
-        assert result.exit_code == 0
-        assert "us_equity: skipped_existing" in result.stdout
-
-    def test_ingest_exits_zero_for_optional_enrichment_failure(self) -> None:
-        outcomes = {"us_news": SourceOutcome(SourceStatus.FAILED, error="no key")}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes):
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--markets", "us_news"])
-        assert result.exit_code == 0
-
-    def test_ingest_exits_zero_for_not_scheduled_required_market(self) -> None:
-        """W03/D04: a closed required market is a planned skip, not a failure."""
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.NOT_SCHEDULED)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes):
-            result = runner.invoke(app, ["ingest", "--date", "2024-11-28", "--markets", "us_equity"])
-        assert result.exit_code == 0
-        assert "us_equity: not_scheduled" in result.stdout
-
-
-class TestPipelineExitMatrix:
-    """W03/D04: not_scheduled is a planned skip and never flips the CLI exit status."""
-
-    def test_pipeline_not_scheduled_scope_exits_zero(self) -> None:
-        results = {
-            "ingestion": {"success": True, "not_scheduled": ["us_equity"], "required_failures": []},
-            "features": {"success": True, "skipped": True, "reason": "not_scheduled_scope"},
-            "ml": {"success": True, "skipped": True, "reason": "not_scheduled_scope"},
-        }
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-11-28", "--markets", "us_equity"])
-        assert result.exit_code == 0
-
-    def test_pipeline_required_failure_still_exits_nonzero(self) -> None:
-        results = {
-            "ingestion": {"success": False, "not_scheduled": [], "required_failures": ["us_equity"]},
-            "features": {"success": False, "reason": "required price source failed"},
-            "ml": {"success": False, "skipped": True, "reason": "feature stage failed"},
-        }
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-11-28", "--markets", "us_equity"])
-        assert result.exit_code == 1
-
-
-class TestPipelineSaveResults:
-    def _success_results(self) -> dict[str, Any]:
-        return {
-            "ingestion": {"success": True},
-            "features": {"success": True},
-            "ml": {"success": True},
-        }
-
-    def test_save_results_skipped_on_dry_run(self, tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
-        """Dry-run must persist nothing — not even the results JSON."""
-        monkeypatch.setattr("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path)
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=self._success_results()):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--dry-run", "--save-results"])
-        assert result.exit_code == 0
-        assert list(tmp_path.iterdir()) == []
-        assert "skipped" in result.stdout
-
-    def test_save_results_writes_to_logs_dir(self, tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
-        """Results land in LOGS_DIR where dashboard/exporter.py reads them."""
-        monkeypatch.setattr("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path)
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=self._success_results()):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--save-results"])
-        assert result.exit_code == 0
-        assert (tmp_path / "pipeline_results_2024-01-01.json").exists()
-        assert "pipeline_results_2024-01-01.json" in result.stdout
-
-
-class TestFinnhubSecretsHygiene:
-    @pytest.mark.parametrize("cmd", ["news", "sentiment", "transcripts", "ratings"])
-    def test_no_api_key_option(self, cmd: str) -> None:
-        """--api-key leaks secrets into shell history/process lists; env-only."""
-        result = runner.invoke(app, [cmd, "--help"])
-        assert result.exit_code == 0
-        assert "--api-key" not in result.stdout
-
-
-class TestSecProcessOption:
-    def test_sec_help_preserves_process_flag_and_explains_cost_gate(self) -> None:
-        result = runner.invoke(app, ["sec", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "--process" in help_stdout
-        assert "actual-cost" in help_stdout
-
-    def test_sec_process_fails_before_fetch_without_cost_adapter(self) -> None:
-        with patch("equity_lake.sources.sec_fulltext.SECFilingFetcher") as fetcher:
-            result = runner.invoke(app, ["sec", "--process"])
-        assert result.exit_code == 1
-        assert "no bounded provider actual-cost adapter" in result.stdout
-        fetcher.assert_not_called()
-
-
-class TestSecIngestSurface:
-    """A1: the SEC command declares identity and admits silver rows (plan 20261128-01)."""
-
-    def test_sec_help_scan(self) -> None:
-        """Every flag the admission path needs is on the help surface, with its reason."""
-        result = runner.invoke(app, ["sec", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0, result.stdout
-        help_stdout = strip_ansi(result.stdout)
-        for flag in ("--date", "--tickers", "--lookback", "--market", "--mic", "--lake-dir", "--process", "--dry-run"):
-            assert flag in help_stdout, flag
-        assert "actual-cost" in help_stdout
-        assert "never inferred from an exchange name" in help_stdout
-
-    def test_sec_requires_an_asserted_mic_before_fetching(self) -> None:
-        """The venue is the operator's assertion; there is no default and no guess."""
-        with patch("equity_lake.sources.sec_fulltext.SECFilingFetcher") as fetcher:
-            result = runner.invoke(app, ["sec", "--date", "2024-01-01"])
-        assert result.exit_code == 1
-        assert "--mic is required" in strip_ansi(result.stdout)
-        fetcher.assert_not_called()
-
-    def test_transcripts_require_an_asserted_mic_before_fetching(self) -> None:
-        """The Finnhub transcript path stamps the same declared identity."""
-        with patch("equity_lake.sources.transcripts.EarningsTranscriptFetcher") as fetcher:
-            result = runner.invoke(app, ["transcripts", "--date", "2024-01-01"])
-        assert result.exit_code == 1
-        assert "--mic is required" in strip_ansi(result.stdout)
-        fetcher.assert_not_called()
-
-
-class TestSecWriteFailureContract:
-    def test_sec_write_failure_exits_nonzero(self) -> None:
-        class FakeSecFetcher:
-            def __init__(self, **_kwargs: object) -> None: ...
-
-            def fetch(self, trading_date):  # type: ignore[no-untyped-def]
-                return pl.DataFrame({"ticker": ["AAPL"], "body": ["10-K excerpt"]})
-
-        with (
-            patch("equity_lake.sources.sec_fulltext.SECFilingFetcher", FakeSecFetcher),
-            patch("equity_lake.ingestion.writers.upsert_dataset", return_value=False),
-        ):
-            result = runner.invoke(app, ["sec", "--date", "2024-01-01", "--mic", "XNAS"])
-        assert result.exit_code == 1
-        assert "Failed to write SEC bronze data" in result.stdout
-
-    def test_financials_write_failure_exits_nonzero(self) -> None:
-        class FakeFinancialsFetcher:
-            def __init__(self, tickers: list[str] | None = None, lookback_days: int = 120) -> None: ...
-
-            def fetch(self, trading_date):  # type: ignore[no-untyped-def]
-                return pl.DataFrame({"ticker": ["AAPL"], "total_assets": [1.0]})
-
-        with (
-            patch("equity_lake.sources.sec_financials.SECFinancialsFetcher", FakeFinancialsFetcher),
-            patch("equity_lake.ingestion.writers.upsert_dataset", return_value=False),
-        ):
-            result = runner.invoke(app, ["financials", "--date", "2024-01-01"])
-        assert result.exit_code == 1
-        assert "Failed to write SEC financials" in result.stdout
-
-
-class TestPerMarketDateResolution:
-    """ADR-0010 Decision 5: single-market runs resolve the run date on that market's calendar.
-
-    Uses a mocked calendar (deterministic session sets, no exchange_calendars
-    holiday drift): XSHG is closed Oct 1-8 (Golden Week), XNYS trades throughout.
-    """
-
-    CN_SESSIONS = {date(2026, 9, 30), date(2026, 10, 9)}
-    US_SESSIONS = {date(2026, 9, 30)} | {date(2026, 10, d) for d in range(1, 10)}
-
-    @staticmethod
-    def _mocked_calendar() -> tuple[Any, Any]:
-        from equity_lake.core.paths import canonical_market
-
-        def fake_is_trading_day(market: str, d: date) -> bool:
-            sessions = TestPerMarketDateResolution.CN_SESSIONS if canonical_market(market) == "cn_ashare" else TestPerMarketDateResolution.US_SESSIONS
-            return d in sessions
-
-        class _FixedToday(date):
-            @classmethod
-            def today(cls) -> Self:
-                return cls(2026, 10, 9)
-
-        return (
-            patch("equity_lake.core.calendar.is_trading_day", side_effect=fake_is_trading_day),
-            patch("equity_lake.core.dates.date", _FixedToday),
-        )
-
-    def test_single_cn_market_resolves_cn_trading_date(self) -> None:
-        cal_patch, today_patch = self._mocked_calendar()
-        with cal_patch, today_patch, patch("equity_lake.pipeline.execute_eod_pipeline", return_value={}) as mock_pipeline:
-            result = runner.invoke(app, ["pipeline", "--markets", "cn_ashare"])
-        assert result.exit_code == 0
-        # XSHG last session before 2026-10-09 is 2026-09-30 (Golden Week), not 2026-10-08.
-        assert mock_pipeline.call_args.kwargs["trading_date"] == date(2026, 9, 30)
-
-    def test_single_market_short_alias_resolves_same_calendar(self) -> None:
-        cal_patch, today_patch = self._mocked_calendar()
-        with cal_patch, today_patch, patch("equity_lake.pipeline.execute_eod_pipeline", return_value={}) as mock_pipeline:
-            result = runner.invoke(app, ["pipeline", "--markets", "cn"])
-        assert result.exit_code == 0
-        assert mock_pipeline.call_args.kwargs["trading_date"] == date(2026, 9, 30)
-
-    def test_multi_market_run_falls_back_to_us_calendar_with_warning(self) -> None:
-        cal_patch, today_patch = self._mocked_calendar()
-        with (
-            cal_patch,
-            today_patch,
-            patch("equity_lake.cli._app.logger") as mock_logger,
-            patch("equity_lake.pipeline.execute_eod_pipeline", return_value={}) as mock_pipeline,
-        ):
-            result = runner.invoke(app, ["pipeline", "--markets", "us,cn"])
-        assert result.exit_code == 0
-        # No single price-market context: the US calendar resolves Oct 8, with a logged warning.
-        assert mock_pipeline.call_args.kwargs["trading_date"] == date(2026, 10, 8)
-        assert mock_logger.warning.call_args.args[0] == "run_date_resolved_with_us_calendar"
+        assert not (lake_roots / "04_platinum").exists()
+        assert list(lake_roots.rglob("*.parquet")) == []
 
 
 class TestBacktestCleanError:
     def test_backtest_engine_failure_exits_cleanly(self) -> None:
+        """A failing engine surfaces as ``backtest failed: …`` and exit 1, never a traceback.
+
+        Class (c): a real run needs OHLCV history for every ticker; the engine itself is
+        covered in ``tests/unit/test_backtesting_regressions.py`` and
+        ``tests/unit/test_backtest_metrics.py``. Only the CLI's error surface is pinned.
+        """
+
         class BoomEngine:
-            def __init__(self, **kwargs: Any) -> None: ...
+            def __init__(self, **_kwargs: Any) -> None: ...
 
             def run(self) -> NoReturn:
                 raise RuntimeError("data missing")
 
         with patch("equity_lake.backtesting.VectorBacktestEngine", BoomEngine):
             result = runner.invoke(app, ["backtest", "--start-date", "2024-01-01", "--end-date", "2024-03-01"])
+
         assert result.exit_code == 1
-        assert "backtest failed: data missing" in result.stdout
+        # A controlled exit, not an escaping RuntimeError: CliRunner reports the latter as exit 1 too.
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert "backtest failed: data missing" in strip_ansi(result.stdout)
+
+
+class TestBackfillScope:
+    """A landing run must be expressible as an explicit ticker/date scope.
+
+    ``tests/unit/test_backfill.py`` covers the per-date orchestration; these drive the
+    real command against a redirected lake and observe the scope the vendor is asked for,
+    which is what decides whether a "scoped" landing silently lands the whole universe.
+    """
+
+    def test_backfill_dedupes_the_explicit_ticker_scope(self, lake_roots: Path) -> None:
+        """Falsified by: accepting the flag but never passing it on, which backfills the whole universe."""
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            result = runner.invoke(
+                app, ["backfill", "--start", "2024-01-02", "--end", "2024-01-03", "--markets", "us_equity", "--tickers", "AAPL,MSFT,AAPL"]
+            )
+
+        assert result.exit_code == 0, result.stdout
+        assert calls, "the run never reached the vendor, so the scope was never exercised"
+        assert {tuple(names) for names in calls} == {("AAPL", "MSFT")}, calls
+        assert sorted(_bronze_frame(lake_roots)["ticker"].unique()) == ["AAPL", "MSFT"]
+
+    def test_backfill_without_tickers_keeps_the_configured_scope(self, lake_roots: Path) -> None:
+        """Omitting the flag must not narrow or invent a scope: the vendor sees the configured universe."""
+        from equity_lake.core.config import TickerConfig
+
+        configured = TickerConfig().get_tickers_for_market("us")
+        assert len(configured) > 1, "the configured universe must be more than one ticker for this to mean anything"
+        calls: list[list[str]] = []
+        with patch("yfinance.download", side_effect=_fake_vendor(calls)):
+            result = runner.invoke(app, ["backfill", "--start", "2024-01-02", "--end", "2024-01-02", "--markets", "us_equity"])
+
+        assert result.exit_code == 0, result.stdout
+        assert calls and sorted(calls[0]) == sorted(configured)
+        assert sorted(_bronze_frame(lake_roots)["ticker"].unique()) == sorted(configured)
+
+    def test_backfill_rejects_an_explicitly_empty_ticker_scope(self, lake_roots: Path) -> None:
+        """An empty explicit scope is refused, never broadened (mirrors ``ingest``)."""
+        result = runner.invoke(app, ["backfill", "--start", "2024-01-02", "--markets", "us_equity", "--tickers", ""])
+
+        assert result.exit_code == 1
+        assert "empty scope" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+
+class TestSecProcessOption:
+    def test_sec_process_fails_before_fetch_without_cost_adapter(self, lake_roots: Path) -> None:
+        """``--process`` is priced evidence: no bounded actual-cost adapter means no fetch, exit 1."""
+        result = runner.invoke(app, ["sec", "--process"])
+
+        assert result.exit_code == 1
+        assert "no bounded provider actual-cost adapter" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+
+class TestSecIngestSurface:
+    """A1: the SEC command declares identity and admits silver rows (plan 20261128-01)."""
+
+    def test_transcripts_require_an_asserted_mic_before_fetching(self, lake_roots: Path) -> None:
+        """The Finnhub transcript path stamps a declared identity, so it refuses without one."""
+        result = runner.invoke(app, ["transcripts", "--date", "2024-01-01"])
+
+        assert result.exit_code == 1
+        assert "--mic is required" in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+
+
+class TestSecWriteFailureContract:
+    """A batch the write boundary refuses exits non-zero and lands nothing.
+
+    The refusal is real: the fetched frame violates the dataset's own column contract
+    (no ``article_id`` / no ``date`` and ``filing_type``), so the shared writer refuses
+    it before any Delta write. Falsified by: reporting a refused batch as success, or by
+    a write path that persists it anyway. The fetcher is the vendor/network seam, so it
+    is the one thing substituted.
+    """
+
+    @pytest.mark.parametrize(
+        ("fetcher_target", "argv", "message", "frame"),
+        [
+            (
+                "equity_lake.sources.sec_fulltext.SECFilingFetcher",
+                ["sec", "--date", "2024-01-01", "--mic", "XNAS"],
+                "Failed to write SEC bronze data",
+                {"ticker": ["AAPL"], "body": ["10-K excerpt"]},
+            ),
+            (
+                "equity_lake.sources.sec_financials.SECFinancialsFetcher",
+                ["financials", "--date", "2024-01-01"],
+                "Failed to write SEC financials",
+                {"ticker": ["AAPL"], "total_assets": [1.0]},
+            ),
+        ],
+        ids=["sec", "financials"],
+    )
+    def test_a_refused_batch_exits_nonzero_and_writes_nothing(
+        self, lake_roots: Path, fetcher_target: str, argv: list[str], message: str, frame: dict[str, list[object]]
+    ) -> None:
+        class _Fetcher:
+            def __init__(self, **_kwargs: object) -> None: ...
+
+            def fetch(self, _trading_date: date) -> pl.DataFrame:
+                return pl.DataFrame(frame)
+
+        with patch(fetcher_target, _Fetcher):
+            result = runner.invoke(app, argv)
+
+        assert result.exit_code == 1, result.stdout
+        assert message in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet")) == []
+        assert list(lake_roots.rglob("_delta_log")) == []
 
 
 class TestDemoSeedSafety:
-    _summary = {"tickers": 3, "rows": 100, "days": 10, "source": "synthetic", "path": "data/sample", "dry_run": False}
+    """``demo seed`` is offline-safe and cheap: it runs for real against a redirected ``data/``.
 
-    def test_demo_seed_defaults_to_sample_lake(self) -> None:
-        with patch("equity_lake.devtools.seed_demo.seed_demo", return_value=dict(self._summary)) as mock_seed:
-            result = runner.invoke(app, ["demo", "seed"])
-        assert result.exit_code == 0
-        kwargs = mock_seed.call_args.kwargs
-        assert kwargs["lake_dir"] is None  # module default resolves to data/sample
-        assert kwargs["overwrite_production_lake"] is False
+    ``tests/unit/test_seed_demo.py`` covers the seeding itself; what is pinned here is the
+    CLI's target selection and its write/refusal contract (the sample lake by default, the
+    canonical lake only with confirmation, and nothing at all under ``--dry-run``).
+    """
 
-    def test_demo_seed_dry_run_flag_passthrough(self) -> None:
-        dry_summary = {**self._summary, "dry_run": True}
-        with patch("equity_lake.devtools.seed_demo.seed_demo", return_value=dry_summary) as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--dry-run"])
-        assert result.exit_code == 0
-        assert mock_seed.call_args.kwargs["dry_run"] is True
+    SEED_ARGS = ("--tickers", "AAPL", "--years", "0.1", "--end-date", "2024-06-28", "--seed", "7")
+
+    def test_demo_seed_defaults_to_the_sample_lake(self, lake_roots: Path, tmp_path: Path) -> None:
+        """No ``--lake`` means ``data/sample``, and the canonical lake stays untouched."""
+        result = runner.invoke(app, ["demo", "seed", *self.SEED_ARGS])
+
+        assert result.exit_code == 0, result.stdout
+        shifted = pl.read_delta(str(tmp_path / "sample" / "01_bronze" / "market_data" / "us_equity"))
+        assert shifted["ticker"].unique().to_list() == ["AAPL"]
+        assert not (lake_roots / "01_bronze").exists(), "a default seed must never touch the canonical lake"
+
+    def test_demo_seed_dry_run_writes_nothing(self, lake_roots: Path, tmp_path: Path) -> None:
+        """Safety invariant: a dry run persists nothing under the target root."""
+        result = runner.invoke(app, ["demo", "seed", *self.SEED_ARGS, "--dry-run"])
+
+        assert result.exit_code == 0, result.stdout
         assert "Would seed" in result.stdout
+        assert list(tmp_path.rglob("*.parquet")) == []
 
-    def test_demo_seed_production_lake_abort_without_confirmation(self) -> None:
-        with patch("equity_lake.devtools.seed_demo.seed_demo") as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--lake", str(LAKE_DIR)], input="n\n")
-        assert result.exit_code == 1
-        mock_seed.assert_not_called()
+    @pytest.mark.parametrize("answer", ["n\n", ""], ids=["declined", "eof-without-stdin"])
+    def test_demo_seed_production_lake_aborts_without_confirmation(self, lake_roots: Path, answer: str) -> None:
+        """A non-interactive run (or a declined prompt) must abort the overwrite, not seed."""
+        result = runner.invoke(app, ["demo", "seed", *self.SEED_ARGS, "--lake", str(lake_roots)], input=answer)
 
-    def test_demo_seed_production_lake_aborts_on_eof_without_confirmation(self) -> None:
-        """Non-interactive runs (no stdin) must abort the overwrite, not seed."""
-        with patch("equity_lake.devtools.seed_demo.seed_demo") as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--lake", str(LAKE_DIR)], input="")
         assert result.exit_code != 0
-        mock_seed.assert_not_called()
+        assert list(lake_roots.rglob("*.parquet")) == []
 
-    def test_demo_seed_production_lake_confirmed_proceeds(self) -> None:
-        with patch("equity_lake.devtools.seed_demo.seed_demo", return_value=dict(self._summary)) as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--lake", str(LAKE_DIR)], input="y\n")
-        assert result.exit_code == 0
-        kwargs = mock_seed.call_args.kwargs
-        assert kwargs["overwrite_production_lake"] is True
-        assert kwargs["lake_dir"] == LAKE_DIR
+    def test_demo_seed_production_lake_confirmed_proceeds(self, lake_roots: Path) -> None:
+        result = runner.invoke(app, ["demo", "seed", *self.SEED_ARGS, "--lake", str(lake_roots)], input="y\n")
 
-    def test_demo_seed_production_lake_flag_skips_prompt(self) -> None:
-        with patch("equity_lake.devtools.seed_demo.seed_demo", return_value=dict(self._summary)) as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--lake", str(LAKE_DIR), "--overwrite-production-lake"])
-        assert result.exit_code == 0
-        assert mock_seed.call_args.kwargs["overwrite_production_lake"] is True
+        assert result.exit_code == 0, result.stdout
+        seeded = pl.read_delta(str(lake_roots / "01_bronze" / "market_data" / "us_equity"))
+        assert seeded["ticker"].unique().to_list() == ["AAPL"]
 
-    def test_demo_seed_overwrite_flag_requires_lake(self) -> None:
-        with patch("equity_lake.devtools.seed_demo.seed_demo") as mock_seed:
-            result = runner.invoke(app, ["demo", "seed", "--overwrite-production-lake"])
+    def test_demo_seed_production_lake_flag_skips_the_prompt(self, lake_roots: Path) -> None:
+        """``--overwrite-production-lake`` is the script-friendly path: no stdin, no prompt."""
+        result = runner.invoke(app, ["demo", "seed", *self.SEED_ARGS, "--lake", str(lake_roots), "--overwrite-production-lake"])
+
+        assert result.exit_code == 0, result.stdout
+        assert "Continue?" not in strip_ansi(result.stdout)
+        assert list(lake_roots.rglob("*.parquet"))
+
+    def test_demo_seed_overwrite_flag_requires_lake(self, lake_roots: Path, tmp_path: Path) -> None:
+        """Authorizing an overwrite with no target is refused, and nothing is seeded."""
+        result = runner.invoke(app, ["demo", "seed", "--overwrite-production-lake"])
+
         assert result.exit_code == 1
-        mock_seed.assert_not_called()
+        assert "--overwrite-production-lake requires --lake" in strip_ansi(result.stdout)
+        assert list(tmp_path.rglob("*.parquet")) == []
 
 
-class TestQueryDefaults:
-    def test_query_db_default_is_canonical_constant(self) -> None:
-        from equity_lake.core.paths import DUCKDB_DEFAULT_PATH
+class TestQueryCommand:
+    """``equity query`` for real, against an in-memory DuckDB over the redirected lake.
 
-        result = runner.invoke(app, ["query", "--help"])
-        assert result.exit_code == 0
-        assert DUCKDB_DEFAULT_PATH.name in strip_ansi(result.stdout)
-
-
-class TestQueryErrorContract:
-    """Query failures fail loudly (Wave A, handoff 20260910-01): QueryError → exit 1."""
-
-    @staticmethod
-    def _patched_db() -> Any:
-        return patch("equity_lake.storage.duckdb.EquityDataDB")
-
-    def test_query_unknown_name_exits_1(self) -> None:
-        from equity_lake.storage.duckdb import QueryError
-
-        with self._patched_db() as db_cls:
-            db_cls.return_value.__enter__.return_value.run_named_query.side_effect = QueryError(
-                "Unknown query 'nope'; available: latest_summary, ..."
-            )
-            result = runner.invoke(app, ["query", "--query", "nope"])
-        assert result.exit_code == 1
-        assert "Unknown query 'nope'" in result.output
-
-    def test_query_bad_sql_exits_1(self) -> None:
-        from equity_lake.storage.duckdb import QueryError
-
-        with self._patched_db() as db_cls:
-            db_cls.return_value.__enter__.return_value.run_named_query.side_effect = QueryError("SQL syntax error")
-            result = runner.invoke(app, ["query", "--query", "latest_summary"])
-        assert result.exit_code == 1
-        assert "SQL syntax error" in result.output
-
-    def test_query_named_empty_is_warning_exit_0(self) -> None:
-        with self._patched_db() as db_cls:
-            db_cls.return_value.__enter__.return_value.run_named_query.return_value = pl.DataFrame()
-            result = runner.invoke(app, ["query", "--query", "latest_summary"])
-        assert result.exit_code == 0
-        assert "No results for query: latest_summary" in result.output
-
-    def test_query_run_all_empty_reports_no_results_exit_0(self) -> None:
-        with self._patched_db() as db_cls:
-            db_cls.return_value.__enter__.return_value.run_all_queries.return_value = {"latest_summary": pl.DataFrame()}
-            result = runner.invoke(app, ["query"])
-        assert result.exit_code == 0
-        assert "No results" in result.output
-
-
-class TestDefaultWindows:
-    """Per-command rolling defaults, pinned to their real consumers (values unchanged).
-
-    Pre-change behaviour, verified against HEAD: ``compare``/``ablate`` rolled
-    ~2y (730d) and ``ml train`` rolled ~1y (365d). The handoff prose inverted
-    these, so the wiring assertions below bind each constant to its command.
+    ``EquityDataDB`` builds its market views from ``core.paths.market_dir``, so an empty
+    (redirected) lake makes every named query genuinely return zero rows, and a lake with
+    a written bronze partition makes ``latest_summary`` genuinely return it.
     """
 
-    def test_ml_compare_ablate_lookback_is_730(self) -> None:
-        from equity_lake.cli.commands import ml as ml_cmd
+    def test_query_unknown_name_exits_1(self, lake_roots: Path) -> None:
+        result = runner.invoke(app, ["query", "--query", "nope", "--db", ":memory:"])
 
-        assert ml_cmd._COMPARE_LOOKBACK_DAYS == 730
-        start, end = ml_cmd._compare_default_window()
-        assert (end - start).days == 730
-
-    def test_ml_train_lookback_is_365(self) -> None:
-        from equity_lake.cli.commands import ml as ml_cmd
-
-        assert ml_cmd._TRAIN_LOOKBACK_DAYS == 365
-
-    def test_intelligence_forecast_lookback_is_365(self) -> None:
-        from equity_lake.cli.commands import intelligence as intel_cmd
-
-        assert intel_cmd._FORECAST_LOOKBACK_DAYS == 365
-
-    def test_lookback_constants_are_wired_to_their_consumers(self) -> None:
-        """Constants must stay bound to the command that consumes them (F1)."""
-        import inspect
-
-        from equity_lake.cli.commands import intelligence as intel_cmd
-        from equity_lake.cli.commands import ml as ml_cmd
-
-        # compare + ablate reach the window through the shared _prepare_run preamble.
-        assert "_COMPARE_LOOKBACK_DAYS" in inspect.getsource(ml_cmd._compare_default_window)
-        assert "_compare_default_window" in inspect.getsource(ml_cmd._prepare_run)
-        # train and forecast wire their own constants directly.
-        assert "_TRAIN_LOOKBACK_DAYS" in inspect.getsource(ml_cmd.ml_train)
-        assert "_COMPARE_LOOKBACK_DAYS" not in inspect.getsource(ml_cmd.ml_train)
-        assert "_TRAIN_LOOKBACK_DAYS" not in inspect.getsource(ml_cmd._prepare_run)
-        assert "_FORECAST_LOOKBACK_DAYS" in inspect.getsource(intel_cmd.forecast)
-
-    def test_shared_default_window_shape(self) -> None:
-        from datetime import date, timedelta
-
-        from equity_lake.cli._app import _default_window
-
-        start, end = _default_window(365)
-        assert end == date.today()
-        assert start == date.today() - timedelta(days=365)
-
-
-def _iter_command_paths() -> Iterator[tuple[str, ...]]:
-    """Enumerate every command path registered on the unified CLI.
-
-    Reads the live Typer registry, so new commands are covered automatically.
-    """
-
-    def walk(group: typer.Typer, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
-        for cmd in group.registered_commands:
-            if cmd.name:
-                yield (*prefix, cmd.name)
-        for sub in group.registered_groups:
-            if sub.name and sub.typer_instance is not None:
-                yield from walk(sub.typer_instance, (*prefix, sub.name))
-
-    yield from walk(app)
-
-
-class TestFullHelpScan:
-    """Every registered command must render --help cleanly (handoff 04 §7 debt)."""
-
-    @pytest.mark.parametrize("cmd", sorted(_iter_command_paths()), ids=lambda c: " ".join(c))
-    def test_command_help_renders(self, cmd: tuple[str, ...]) -> None:
-        result = runner.invoke(app, [*cmd, "--help"])
-        assert result.exit_code == 0, f"{' '.join(cmd)} --help failed:\n{result.stdout}"
-        assert result.stdout.strip(), f"{' '.join(cmd)} --help produced no help text"
-
-
-class TestMonitorExitCode:
-    """`equity monitor` must fail (exit 1) when the pipeline is unhealthy."""
-
-    def _invoke_monitor(self, healthy: bool) -> Result:
-        with patch("equity_lake.monitoring.health.PipelineMonitor") as monitor_cls:
-            inst = monitor_cls.return_value
-            inst.run_health_check.return_value = healthy
-            inst.check_results = {"tables_exist": healthy, "freshness": healthy}
-            result = runner.invoke(app, ["monitor"])
-        return result
-
-    def test_exits_zero_when_healthy(self) -> None:
-        result = self._invoke_monitor(healthy=True)
-        assert result.exit_code == 0
-        assert "HEALTHY" in result.stdout
-
-    def test_exits_one_when_unhealthy(self) -> None:
-        result = self._invoke_monitor(healthy=False)
         assert result.exit_code == 1
-        assert "ISSUES" in result.stdout
+        assert "Unknown query 'nope'" in strip_ansi(result.stdout)
 
+    def test_query_named_empty_is_warning_exit_0(self, lake_roots: Path) -> None:
+        result = runner.invoke(app, ["query", "--query", "latest_summary", "--db", ":memory:"])
 
-class TestW02ExitContract:
-    """W02: deterministic exits for success, degradation, coverage, limits, dry-run."""
+        assert result.exit_code == 0, result.stdout
+        assert "No results for query: latest_summary" in strip_ansi(result.stdout)
 
-    def _pipeline(self, results: dict[str, Any], args: list[str] | None = None) -> tuple[Result, MagicMock]:
-        with patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results) as mock_pipeline:
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", *(args or [])])
-        return result, mock_pipeline
+    def test_query_run_all_empty_reports_no_results_exit_0(self, lake_roots: Path) -> None:
+        result = runner.invoke(app, ["query", "--db", ":memory:"])
 
-    def test_full_success_exits_zero(self) -> None:
-        results = {
-            "scope": {"tickers": ["AAPL"]},
-            "ingestion": {"success": True, "partial": False, "optional_failures": []},
-            "features": {"success": True, "coverage": {"requested": ["AAPL"], "produced": ["AAPL"], "missing": {}}},
-            "ml": {"success": True, "results": {}},
-        }
-        result, _ = self._pipeline(results)
-        assert result.exit_code == 0
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "Query: latest_summary" in out
+        assert "No results" in out
 
-    def test_coverage_failure_exits_nonzero(self) -> None:
-        """W02/F07 (D02): missing requested ticker coverage fails the run."""
-        results = {
-            "scope": {"tickers": ["AAPL", "MSFT"]},
-            "ingestion": {"success": True, "partial": False, "optional_failures": []},
-            "features": {
-                "success": False,
-                "coverage": {"requested": ["AAPL", "MSFT"], "produced": ["AAPL"], "missing": {"MSFT": "insufficient_history"}},
-                "error": "missing requested ticker coverage: MSFT=insufficient_history",
-            },
-            "ml": {"success": False, "skipped": True, "reason": "feature stage failed"},
-        }
-        result, _ = self._pipeline(results)
-        assert result.exit_code == 1
+    def test_query_reads_the_partition_that_was_written(self, lake_roots: Path) -> None:
+        """The named query scans the real bronze table, so the row it reports comes from the lake."""
+        days = _scoped_lake(lake_roots)
 
-    def test_explicit_skips_exit_zero(self) -> None:
-        results = {
-            "scope": {"tickers": ["AAPL"]},
-            "ingestion": {"success": True, "skipped": True, "reason": "skip_ingestion"},
-            "features": {"success": True, "skipped": True, "reason": "skip_features"},
-            "ml": {"success": True, "skipped": True, "reason": "skip_ml"},
-        }
-        result, _ = self._pipeline(results)
-        assert result.exit_code == 0
+        result = runner.invoke(app, ["query", "--query", "latest_summary", "--db", ":memory:"])
 
-    def test_enrichment_only_planned_skip_exits_zero(self) -> None:
-        results = {
-            "scope": {"tickers": [], "enrichment_only": True},
-            "ingestion": {"success": True},
-            "features": {"success": True, "skipped": True, "reason": "enrichment_only_no_price_scope"},
-            "ml": {"success": True, "skipped": True, "reason": "enrichment_only_no_price_scope"},
-        }
-        result, _ = self._pipeline(results)
-        assert result.exit_code == 0
-
-    def test_explicit_empty_ticker_scope_is_rejected(self) -> None:
-        """W02/F06 (D02): `--tickers ''` is an explicit empty scope, not 'all'."""
-        with patch("equity_lake.pipeline.execute_eod_pipeline") as mock_pipeline:
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--tickers", ""])
-        assert result.exit_code == 1
-        assert "empty scope" in result.stdout
-        mock_pipeline.assert_not_called()
-
-    def test_comma_only_ticker_scope_is_rejected(self) -> None:
-        with patch("equity_lake.pipeline.execute_eod_pipeline") as mock_pipeline:
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--tickers", ", ,"])
-        assert result.exit_code == 1
-        mock_pipeline.assert_not_called()
-
-    def test_dry_run_save_results_writes_nothing(self, tmp_path: Path) -> None:
-        """W02/F25: --save-results under --dry-run must persist nothing."""
-        results = {
-            "scope": {"tickers": ["AAPL"]},
-            "ingestion": {"success": True, "skipped": True, "reason": "dry_run"},
-            "features": {"success": True, "skipped": True, "reason": "dry_run"},
-            "ml": {"success": True, "skipped": True, "reason": "dry_run"},
-        }
-        with (
-            patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results),
-            patch("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path),
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--dry-run", "--save-results"])
-        assert result.exit_code == 0
-        assert "skipped" in result.stdout.lower()
-        assert list(tmp_path.glob("pipeline_results_*.json")) == []
-
-    def test_save_results_writes_json_when_not_dry_run(self, tmp_path: Path) -> None:
-        """The reader/writer seam still persists a normal run's results."""
-        results = {
-            "scope": {"tickers": ["AAPL"]},
-            "ingestion": {"success": True, "partial": False, "optional_failures": []},
-            "features": {"success": True, "coverage": {"requested": ["AAPL"], "produced": ["AAPL"], "missing": {}}},
-            "ml": {"success": True, "results": {}},
-        }
-        with (
-            patch("equity_lake.pipeline.execute_eod_pipeline", return_value=results),
-            patch("equity_lake.cli.commands.pipeline.LOGS_DIR", tmp_path),
-        ):
-            result = runner.invoke(app, ["pipeline", "--date", "2024-01-01", "--save-results"])
-        assert result.exit_code == 0
-        saved = list(tmp_path.glob("pipeline_results_*.json"))
-        assert len(saved) == 1
-        import json
-
-        payload = json.loads(saved[0].read_text())
-        # Added W02 fields survive the round trip for existing readers.
-        assert payload["scope"]["tickers"] == ["AAPL"]
-        assert payload["features"]["coverage"]["produced"] == ["AAPL"]
-
-    def test_ingest_rejects_explicit_empty_ticker_scope(self, tmp_path: Path) -> None:
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion") as mock_ingest:
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--tickers", ""])
-        assert result.exit_code == 1
-        assert "empty scope" in result.stdout
-        mock_ingest.assert_not_called()
-
-    def test_ingest_dry_run_never_reports_written(self) -> None:
-        """W02/F25: a direct ingest dry-run reports dry_run, not written."""
-        outcomes = {"us_equity": SourceOutcome(SourceStatus.DRY_RUN)}
-        with patch("equity_lake.ingestion.orchestrator.run_daily_ingestion", return_value=outcomes):
-            result = runner.invoke(app, ["ingest", "--date", "2024-01-01", "--dry-run", "--markets", "us_equity"])
-        assert result.exit_code == 0
-        assert "dry_run" in result.stdout
-        assert "written" not in result.stdout
-
-
-class TestWidenCommand:
-    def test_widen_help(self) -> None:
-        result = runner.invoke(app, ["widen", "--help"])
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        assert "range fetch per ticker" in help_stdout
-        assert "--lake-dir" in help_stdout
+        out = strip_ansi(result.stdout)
+        assert result.exit_code == 0, out
+        assert "us_equity" in out
+        assert str(days[-1]) in out, "latest_summary did not report the last written session"
 
 
 class TestFeaturesCommand:
     """Stage 1: the explicitly scoped feature run (``equity features``)."""
-
-    def test_features_help_scan(self) -> None:
-        result = runner.invoke(app, ["features", "--help"], env={"COLUMNS": "200"})
-        assert result.exit_code == 0
-        help_stdout = strip_ansi(result.stdout)
-        for flag in ("--tickers", "--start", "--end", "--coverage-basis", "--lake-dir", "--dry-run"):
-            assert flag in help_stdout
-        assert "source_clock" in help_stdout
-        assert "vendor_events_no_clock" in help_stdout
-        assert "without writing Gold rows" in help_stdout
 
     def test_features_requires_an_explicit_ticker_scope(self) -> None:
         result = runner.invoke(app, ["features", "--tickers", "", "--start", "2024-01-02", "--end", "2024-01-03"])
@@ -1530,35 +1120,193 @@ class TestFeaturesCommand:
         assert result.exit_code == 1
         assert "--lake-dir rejected" in result.stdout
 
-    def test_features_propagates_a_coverage_refusal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A run-level refusal (strict basis vs weak-only evidence) exits non-zero."""
-        from equity_lake.core.availability import AvailabilityContractError
+    def test_features_propagates_a_coverage_refusal(self, lake_roots: Path, tmp_path: Path) -> None:
+        """A run-level refusal (strict basis vs weak-only evidence) exits non-zero.
 
-        def _refuse(**_: object) -> dict[object, object]:
-            raise AvailabilityContractError("us_equity/XNAS/AAPL: point-in-time source_clock coverage is unavailable")
+        The evidence is real: the lake records only the clockless vendor basis, so the
+        default ``source_clock`` basis genuinely has nothing to stand on.
+        """
+        root = tmp_path / "weak_only_lake"
+        days = _scoped_lake(root, proof=_weak_proof())
+        before = _files(root)
 
-        monkeypatch.setattr("equity_lake.features.scope_action_inputs", _refuse)
-        result = runner.invoke(app, ["features", "--tickers", "AAPL", "--start", "2024-01-02", "--end", "2024-01-03"])
-        assert result.exit_code == 1
-        assert "Feature run refused" in result.stdout
-        assert "source_clock coverage is unavailable" in result.stdout
-
-    def test_features_dry_run_publishes_no_write(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """--dry-run reaches run_feature_job with dry_run=True and claims nothing was written."""
-        captured: dict[str, object] = {}
-
-        def _fake_job(**kwargs: object) -> pl.DataFrame:
-            captured.update(kwargs)
-            return pl.DataFrame({"market": ["us_equity"], "mic": ["XNAS"], "symbol": ["AAPL"], "date": [date(2024, 1, 2)]})
-
-        monkeypatch.setattr("equity_lake.features.scope_action_inputs", lambda **_: {("us_equity", "XNAS", "AAPL"): (None, None)})
-        monkeypatch.setattr("equity_lake.features.run_feature_job", _fake_job)
         result = runner.invoke(
             app,
-            ["features", "--tickers", "AAPL", "--start", "2024-01-02", "--end", "2024-01-03", "--dry-run"],
+            ["features", "--tickers", "AAPL", "--start", str(days[-1]), "--end", str(days[-1]), "--lake-dir", str(root)],
         )
+
+        assert result.exit_code == 1, result.stdout
+        assert "Feature run refused" in result.stdout
+        assert "source_clock coverage is unavailable" in result.stdout
+        assert _files(root) == before, "a refused run must not write under the lake root"
+
+    @pytest.mark.parametrize(
+        ("extra_args", "gold_expected"),
+        [(("--dry-run",), False), ((), True)],
+        ids=["dry-run", "write"],
+    )
+    def test_features_dry_run_publishes_no_write(self, lake_roots: Path, tmp_path: Path, extra_args: tuple[str, ...], gold_expected: bool) -> None:
+        """A Gold dry run computes the scoped frame and persists nothing under the lake root.
+
+        The ``write`` case is the positive control: the same fixture lake really does
+        produce ``03_gold/features`` without ``--dry-run``, so the dry-run case's absence
+        is evidence and not an empty lake. Falsified by: threading ``dry_run=False`` into
+        the job, or a writer that ignores its dry-run guard.
+        """
+        root = tmp_path / "scope_lake"
+        days = _scoped_lake(root, proof=_weak_proof())
+        before = _files(root)
+
+        result = runner.invoke(
+            app,
+            [
+                "features",
+                "--tickers",
+                "AAPL",
+                "--start",
+                str(days[-1]),
+                "--end",
+                str(days[-1]),
+                "--lake-dir",
+                str(root),
+                "--coverage-basis",
+                WEAK_BASIS,
+                *extra_args,
+            ],
+        )
+
+        gold = root / "03_gold"
         assert result.exit_code == 0, result.stdout
-        assert captured["dry_run"] is True
-        assert captured["coverage_basis"] == "source_clock"
-        assert "nothing written" in result.stdout
-        assert "written to 03_gold/features" not in result.stdout
+        assert "1 feature rows for 1 instrument(s)" in result.stdout, "the run must compute a row, or nothing was proven"
+        if gold_expected:
+            assert list(gold.rglob("*.parquet")), "the fixture lake cannot produce Gold, so the dry-run case is vacuous"
+            assert "written to 03_gold/features" in result.stdout
+        else:
+            assert "dry run, nothing written" in result.stdout
+            assert not gold.exists(), "a dry run created the Gold table"
+            assert _files(root) == before, "a dry run changed files under the lake root"
+
+
+# AGENTS.md: every command has a help-scan test. COMMANDS is derived from the live Typer
+# registry, so a newly registered command is scanned with no edit here. TOKENS holds the
+# help strings that state a contract worth pinning; FORBIDDEN holds flags a command must
+# never advertise. ``()`` is the root help.
+HELP_ENV = {"COLUMNS": "200"}  # one fixed width keeps an option's help on one rendered line
+
+
+def _iter_command_paths() -> Iterator[tuple[str, ...]]:
+    """Enumerate every command path registered on the unified CLI.
+
+    Reads the live Typer registry, so new commands are covered automatically.
+    """
+
+    def walk(group: typer.Typer, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+        for cmd in group.registered_commands:
+            if cmd.name:
+                yield (*prefix, cmd.name)
+        for sub in group.registered_groups:
+            if sub.name and sub.typer_instance is not None:
+                yield from walk(sub.typer_instance, (*prefix, sub.name))
+
+    yield from walk(app)
+
+
+COMMANDS = sorted(_iter_command_paths())
+
+# The registered command set IS the public API, so it is pinned as a golden list: adding a
+# command becomes a visible one-line diff in review, and deleting an ``add_typer`` line or a
+# top-level ``@app.command`` with no TOKENS row can no longer shrink COMMANDS silently. Derived
+# from the live registry above (not hand-typed), then pasted.
+# Kept compact with fmt: off so the golden list stays reviewable and adding a command is a one-line diff.
+# fmt: off
+EXPECTED_COMMAND_PATHS: tuple[tuple[str, ...], ...] = (
+    ("api", "serve"), ("arena", "run"), ("auto-backfill",), ("backfill",), ("backtest",), ("bootstrap", "sample"), ("catalog-generate",),
+    ("config", "export"), ("config", "get"), ("config", "show"), ("config", "validate"), ("corporate-actions",), ("dashboard", "build"),
+    ("dashboard", "h00-build"), ("dashboard", "h00-preview"), ("dashboard", "serve"), ("delta-compact",), ("delta-migrate",), ("delta-vacuum",),
+    ("demo", "seed"), ("doctor",), ("features",), ("financials",), ("forecast",), ("ingest",), ("label-repair",), ("macro",), ("ml", "ablate"),
+    ("ml", "compare"), ("ml", "train"), ("monitor",), ("news",), ("pipeline",), ("portfolio", "backup"), ("portfolio", "backups"),
+    ("portfolio", "compact"), ("portfolio", "import"), ("portfolio", "migrate"), ("portfolio", "positions"), ("portfolio", "prune"),
+    ("portfolio", "reconcile"), ("portfolio", "restore"), ("portfolio", "summary"), ("query",), ("ratings",), ("report", "backtest"), ("sec",),
+    ("sentiment",), ("signal", "history"), ("signal", "scan"), ("sync",), ("tracking", "add"), ("tracking", "deliver"), ("tracking", "digest"),
+    ("tracking", "inbox"), ("tracking", "list"), ("tracking", "migrate-legacy"), ("tracking", "prune"), ("tracking", "readiness"),
+    ("tracking", "remove"), ("tracking", "scan"), ("tracking", "schedule"), ("tracking", "settings"), ("tracking", "shadow"),
+    ("tracking", "update"), ("transcripts",), ("validate", "check"), ("validate", "drift"), ("validate", "profile"), ("widen",),
+)
+# fmt: on
+
+
+def test_registered_cli_surface_is_intact() -> None:
+    """Dropping a group registration or a top-level command must fail here, not silently shrink the CLI."""
+    expected = sorted(EXPECTED_COMMAND_PATHS)
+    assert expected == COMMANDS
+
+
+SEC_FLAGS = ("--date", "--tickers", "--lookback", "--market", "--mic", "--lake-dir", "--process", "--dry-run")
+FEATURE_FLAGS = ("--tickers", "--start", "--end", "--coverage-basis", "--lake-dir", "--dry-run")
+
+TOKENS: dict[tuple[str, ...], tuple[str, ...]] = {
+    (): ("Equity Lake", "ingest", "pipeline", "backtest", "signal", "validate"),
+    ("label-repair",): ("--repair", "report-only"),  # D09: report-only default, bounded repair
+    ("signal", "scan"): ("without scanning",),
+    ("signal", "history"): ("--date", "--limit"),
+    ("tracking", "prune"): ("--older-than", "--dry-run", "--execute", "ledger backups"),  # ADR-0045
+    ("doctor",): ("--as-of", "read-only"),
+    ("dashboard", "h00-build"): ("offline",),
+    ("dashboard", "h00-preview"): ("loopback",),
+    ("bootstrap", "sample"): ("sandbox", "demo seed"),  # F9/T7, ADR-0020
+    ("arena", "run"): ("FindingCards", "--lake", "canonical lake", "PARTIAL", "Exit codes", "evaluated", "ineligible"),
+    ("report", "backtest"): ("attempt evidence", "Findings root", "undated", "Exit codes"),
+    # ADR-0024/0031: one canonical CSV, and report-only wherever a write is possible.
+    ("portfolio",): ("canonical CSV", "import", "positions", "summary", "reconcile", "migrate"),
+    ("portfolio", "import"): ("--file", "--dry-run", "--account", "canonical CSV", "writes nothing", "Exit codes"),
+    ("portfolio", "positions"): ("--as-of", "--marks", "--account", "--max-stale-sessions", "effective-date reconstruction", "Exit codes"),
+    ("portfolio", "summary"): ("--as-of", "--marks", "withholding are **unavailable**, not zero", "Exit codes"),
+    ("portfolio", "reconcile"): ("--as-of", "--statement", "0.00000001 share and 0.01 USD", "Exit codes"),
+    ("portfolio", "migrate"): ("--apply", "--report-only", "writes nothing", "no down-migration", "Exit codes"),
+    ("portfolio", "backup"): ("--output-dir", "--apply", "writes nothing", "off-host", "pruning", "Exit codes"),
+    ("portfolio", "backups"): ("--directory", "read-only", "Exit codes"),
+    ("demo", "seed"): ("offline-safe",),
+    ("ml", "compare"): ("FindingCards",),
+    ("ml", "ablate"): ("--with-text", "text-free baseline", "ablation"),
+    ("ml", "train"): ("--backend",),
+    ("api", "serve"): ("non-loopback", "--allow-unauthenticated-exposure"),
+    ("backfill",): ("--tickers",),
+    ("sec",): SEC_FLAGS + ("actual-cost", "never inferred from an exchange name"),
+    ("query",): (DUCKDB_DEFAULT_PATH.name,),
+    ("widen",): ("range fetch per ticker", "--lake-dir"),
+    ("features",): FEATURE_FLAGS + ("source_clock", "vendor_events_no_clock", "without writing Gold rows"),
+}
+
+# A key passed as a flag leaks into shell history and process lists; env only.
+FORBIDDEN: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("news",): ("--api-key",),
+    ("sentiment",): ("--api-key",),
+    ("transcripts",): ("--api-key",),
+    ("ratings",): ("--api-key",),
+}
+
+HELP_SCANNED = sorted({*TOKENS, *FORBIDDEN})
+
+
+def _render_help(path: tuple[str, ...]) -> Result:
+    return runner.invoke(app, [*path, "--help"], env=HELP_ENV)
+
+
+@pytest.mark.parametrize("cmd", COMMANDS, ids=lambda c: " ".join(c))
+def test_every_command_renders_help(cmd: tuple[str, ...]) -> None:
+    """A broken ``Annotated[...]`` option must fail here, not in an operator's shell."""
+    result = _render_help(cmd)
+    assert result.exit_code == 0, f"equity {' '.join(cmd)} --help failed:\n{result.stdout}"
+    assert "Usage:" in strip_ansi(result.stdout), f"equity {' '.join(cmd)} --help printed no usage"
+
+
+@pytest.mark.parametrize("cmd", HELP_SCANNED, ids=lambda c: " ".join(c) or "root")
+def test_help_documents_its_contract(cmd: tuple[str, ...]) -> None:
+    """Each row pins the words a regression could silently remove from the rendered help."""
+    result = _render_help(cmd)
+    help_text = strip_ansi(result.stdout)
+    assert result.exit_code == 0, f"equity {' '.join(cmd)} --help failed:\n{result.stdout}"
+    missing = [token for token in TOKENS.get(cmd, ()) if token not in help_text]
+    assert not missing, f"equity {' '.join(cmd)} help no longer documents {missing}"
+    advertised = [token for token in FORBIDDEN.get(cmd, ()) if token in help_text]
+    assert not advertised, f"equity {' '.join(cmd)} help advertises {advertised}"

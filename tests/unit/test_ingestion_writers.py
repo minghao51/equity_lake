@@ -1,5 +1,6 @@
 """Tests for partitioned storage writes (Delta Lake by default)."""
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -78,20 +79,6 @@ def test_upsert_dataset_replaces_duplicate_rows(tmp_path: Path) -> None:
     assert float(merged.iloc[0]["close"]) == 20
 
 
-def test_upsert_dataset_accepts_polars(tmp_path: Path) -> None:
-    """Polars inputs round-trip through Delta writes."""
-    trading_date = date(2026, 6, 2)
-    incoming = _valid_ohlcv(trading_date=trading_date)
-    with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
-        assert writers.upsert_dataset(incoming, "us_equity", trading_date)
-
-    from deltalake import DeltaTable
-
-    merged = pl.from_pandas(DeltaTable(str(tmp_path / "us_equity")).to_pandas())
-    assert merged.height == 1
-    assert float(merged["close"][0]) == 15.0
-
-
 def test_price_write_keeps_same_symbol_on_two_mics(tmp_path: Path) -> None:
     day = date(2026, 6, 2)
     for mic, close in (("XNAS", 10.0), ("XNYS", 20.0)):
@@ -136,27 +123,6 @@ def test_upsert_dataset_refuses_quality_failures_by_default(tmp_path: Path) -> N
     assert list(tmp_path.rglob("*")) == []
 
 
-def test_price_write_invokes_real_pointblank_gate_before_delta_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from typing import Any, cast
-
-    from equity_lake.validation.pipeline import ValidationPipeline
-
-    original_validate = cast(Any, ValidationPipeline.validate)
-    calls: list[tuple[str, str | None]] = []
-
-    def _observe_validate(self: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original_validate(self, *args, **kwargs)
-        name = kwargs.get("name")
-        calls.append((str(kwargs.get("data_type", "price")), name if isinstance(name, str) else None))
-        return result
-
-    monkeypatch.setattr(ValidationPipeline, "validate", _observe_validate)
-    with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
-        assert writers.upsert_dataset(_invalid_ohlcv(), "01_bronze/market_data/us_equity", date(2026, 6, 2)) is False
-    assert calls == [("price", "01_bronze/market_data/us_equity_2026-06-02")]
-    assert not list(tmp_path.rglob("*.parquet"))
-
-
 def test_upsert_dataset_explicit_opt_out_skips_quality_gate(tmp_path: Path) -> None:
     with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
         assert writers.upsert_dataset(_invalid_ohlcv(), "us_equity", date(2026, 6, 2), validate_quality=False)
@@ -172,29 +138,6 @@ def test_upsert_dataset_macro_routes_to_macro_schema(tmp_path: Path) -> None:
         assert writers.upsert_dataset(df, "01_bronze/macro", trading_date)
 
 
-def test_quality_data_type_mapping() -> None:
-    assert writers._quality_data_type("us_news") == "news"
-    assert writers._quality_data_type("02_silver/news_sentiment") == "news"
-    assert writers._quality_data_type("us_social_sentiment") == "social"
-    assert writers._quality_data_type("02_silver/social_sentiment") == "social"
-    assert writers._quality_data_type("macro") == "macro"
-    assert writers._quality_data_type("01_bronze/macro") == "macro"
-    for untyped in (
-        "01_bronze/raw_articles",
-        "rss_news",
-        "sec_filings_fulltext",
-        "02_silver/processed_articles",
-        "02_silver/sec_extractions",
-        "us_sec_financials",
-        "us_analyst_ratings",
-        "03_gold/features",
-        "04_platinum/predictions",
-    ):
-        assert writers._quality_data_type(untyped) is None, untyped
-    assert writers._quality_data_type("us_equity") == "price"
-    assert writers._quality_data_type("01_bronze/market_data/jpx_equity") == "price"
-
-
 def _valid_corporate_actions() -> pl.DataFrame:
     return pl.DataFrame(
         {
@@ -208,72 +151,179 @@ def _valid_corporate_actions() -> pl.DataFrame:
     )
 
 
-def test_quality_data_type_corporate_actions() -> None:
-    for market in ("corporate_actions", "01_bronze/corporate_actions", "02_silver/corporate_actions"):
-        assert writers._quality_data_type(market) == "corporate_action", market
+def _invalid_corporate_actions() -> pl.DataFrame:
+    """A negative dividend: corporate-action quality is a signed-value contract."""
+    return _valid_corporate_actions().with_columns(pl.lit(-0.25).alias("value"))
 
 
-class _RecordingLogger:
-    """Isolated structlog stand-in.
+def _invalid_social() -> pl.DataFrame:
+    """A social score outside [-1, 1]; every required social column is present."""
+    return _social_frame().with_columns(pl.when(pl.col("ticker") == "AAPL").then(5.0).otherwise(pl.col("score")).alias("score"))
 
-    structlog's configuration is process-wide: once another test calls
-    ``setup_structured_logging()`` the default print factory is replaced and
-    ``structlog.testing.capture_logs`` no longer intercepts. Replacing the
-    module logger keeps these assertions independent of suite ordering.
+
+def _invalid_news() -> pl.DataFrame:
+    """A sentiment score outside [-1, 1]; every required news column is present."""
+    return pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "date": [date(2026, 6, 2)],
+            "datetime": [datetime(2026, 6, 2, 14, 0)],
+            "source": ["finnhub"],
+            "headline": ["h"],
+            "summary": ["s"],
+            "url": ["https://example.com/1"],
+            "category": ["n"],
+            "sentiment_score": [5.0],
+            "sentiment_label": ["positive"],
+            "relevance_score": [0.9],
+        }
+    )
+
+
+def _invalid_macro() -> pl.DataFrame:
+    """A null indicator beside a valid one: macro quality is a not-null contract.
+
+    Two rows, because an all-null required column is refused by the column-level gate
+    before pointblank ever runs (that refusal is a different bug from a skipped gate).
     """
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def _record(self, event: str, **kwargs: Any) -> None:
-        self.calls.append((event, kwargs))
-
-    def debug(self, event: str, **kwargs: Any) -> None:
-        self._record(event, **kwargs)
-
-    def info(self, event: str, **kwargs: Any) -> None:
-        self._record(event, **kwargs)
-
-    def warning(self, event: str, **kwargs: Any) -> None:
-        self._record(event, **kwargs)
-
-    def error(self, event: str, **kwargs: Any) -> None:
-        self._record(event, **kwargs)
+    return pl.DataFrame(
+        {
+            "date": [date(2026, 6, 2), date(2026, 6, 3)],
+            "indicator": ["vix", None],
+            "value": [4.2, 5.0],
+            "source": ["fred", "fred"],
+            "updated_at": [datetime(2026, 6, 2, 12, 0), datetime(2026, 6, 3, 12, 0)],
+        }
+    )
 
 
-def _warned_markets(recorder: _RecordingLogger) -> list[Any]:
-    """Markets named by ``unknown_market_key_ohlcv_default`` warning calls."""
-    return [kwargs["market"] for event, kwargs in recorder.calls if event == "unknown_market_key_ohlcv_default"]
+def _invalid_article() -> pl.DataFrame:
+    """A null ``article_id`` beside a keyed row, carrying every route's dedupe key.
+
+    The key columns of both article key shapes are present (``source_url``/``document_id``
+    /``section`` for the feed routes, ``ticker`` for processed articles), so the only thing
+    that can refuse this batch is the article gate itself.
+    """
+    return pl.DataFrame(
+        {
+            "article_id": ["art-1", None],
+            "source_type": ["rss", "rss"],
+            "source_url": ["https://example.com/1", "https://example.com/2"],
+            "document_id": ["doc-1", "doc-2"],
+            "section": ["body", "body"],
+            "title": ["headline", "headline2"],
+            "date": [date(2026, 6, 2), date(2026, 6, 2)],
+            "ticker": ["AAPL", "AAPL"],
+        }
+    )
 
 
-def test_unknown_market_key_logs_and_keeps_ohlcv_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unknown key warns instead of silently vanishing; known keys stay silent (Wave B)."""
-    recorder = _RecordingLogger()
-    monkeypatch.setattr(writers, "logger", recorder)
+def _invalid_jpx_ohlcv() -> pl.DataFrame:
+    """A price row with complete identity and a negative close: only the gate can refuse it."""
+    return pl.DataFrame(
+        {
+            "market": ["jpx_equity"],
+            "mic": ["XTKS"],
+            "symbol": ["7203"],
+            "ticker": ["7203"],
+            "date": [date(2026, 6, 2)],
+            "open": [10.0],
+            "high": [11.0],
+            "low": [9.0],
+            "close": [-5.0],
+            "volume": [1000],
+        }
+    )
 
-    assert writers._dedupe_key_columns("01_bronze/not_a_market") == ["ticker", "date"]
-    assert _warned_markets(recorder) == ["01_bronze/not_a_market"]
 
-    # Canonical price routes (long key and bronze path form) must not warn.
-    recorder.calls.clear()
-    assert writers._dedupe_key_columns("us_equity") == ["ticker", "date"]
-    assert writers._dedupe_key_columns("01_bronze/market_data/jpx_equity") == ["ticker", "date"]
-    assert writers._dedupe_key_columns("03_gold/features")
-    assert _warned_markets(recorder) == []
+ARTICLE_ROUTES = (
+    "01_bronze/raw_articles",
+    "rss_news",
+    "reddit_posts",
+    "stocktwits_messages",
+    "us_earnings_transcripts",
+    "sec_filings_fulltext",
+    "02_silver/processed_articles",
+)
 
 
-def test_validate_schema_unknown_market_key_logs_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``validate_schema`` warns for the same unknown-key fallthrough."""
-    recorder = _RecordingLogger()
-    monkeypatch.setattr(writers, "logger", recorder)
-    frame = _valid_ohlcv()
+@pytest.mark.parametrize(
+    ("routes", "invalid_frame", "write_kwargs"),
+    [
+        pytest.param(("us_equity", "01_bronze/not_a_market"), _invalid_ohlcv, {}, id="price"),
+        pytest.param(("01_bronze/market_data/jpx_equity",), _invalid_jpx_ohlcv, {}, id="price-jpx"),
+        pytest.param(("us_news", "02_silver/news_sentiment"), _invalid_news, {}, id="news"),
+        pytest.param(("us_social_sentiment", "02_silver/social_sentiment"), _invalid_social, {}, id="social"),
+        pytest.param(("macro", "01_bronze/macro"), _invalid_macro, {}, id="macro"),
+        pytest.param(ARTICLE_ROUTES, _invalid_article, {}, id="article"),
+        pytest.param(
+            ("us_analyst_ratings", "02_silver/analyst_ratings"),
+            lambda: _analyst_ratings_frame(consensus=5.0),
+            {},
+            id="analyst_ratings",
+        ),
+        pytest.param(
+            ("us_sec_financials", "02_silver/sec_financials"),
+            lambda: _sec_financials_frame(revenue=float("inf")),
+            {},
+            id="sec_financials",
+        ),
+        pytest.param(
+            ("corporate_actions", "01_bronze/corporate_actions", "02_silver/corporate_actions"),
+            _invalid_corporate_actions,
+            {"partition_by": ["ex_date"]},
+            id="corporate_action",
+        ),
+    ],
+)
+def test_no_dataset_route_writes_a_quality_invalid_frame(
+    tmp_path: Path, routes: tuple[str, ...], invalid_frame: Callable[[], pl.DataFrame], write_kwargs: dict[str, Any]
+) -> None:
+    """VALID-3: every route refuses one bad row; none falls through to an unvalidated write.
 
-    assert writers.validate_schema(frame, "01_bronze/not_a_market") is True
-    assert _warned_markets(recorder) == ["01_bronze/not_a_market"]
+    Each frame is column-valid for its route and carries every key/partition the route needs,
+    so the only thing that can refuse it is the route's own pointblank gate — a route that
+    silently skips the gate writes the bad row instead. Falsified by: a new route with no
+    registered schema, or a gate that reports failure but writes anyway.
 
-    recorder.calls.clear()
-    assert writers.validate_schema(frame, "us_equity") is True
-    assert _warned_markets(recorder) == []
+    ``02_silver/sec_extractions`` is deliberately absent: its column contract is the OHLCV
+    one, so it is refused before the type gate could matter, and a case that cannot fail is
+    worse than no case. That table is written by ``_write_silver_generic``, not by this route.
+    """
+    for route in routes:
+        scoped = tmp_path / route.replace("/", "_")
+        assert writers.upsert_dataset(invalid_frame(), route, date(2026, 6, 2), lake_dir=scoped, **write_kwargs) is False, route
+        assert not list(scoped.rglob("*.parquet")), route
+
+
+def test_an_unknown_dataset_key_keeps_the_ohlcv_contract(tmp_path: Path) -> None:
+    """An unknown route falls back to the OHLCV contract instead of vanishing or skipping.
+
+    Observable consequences, both public: the write lands, and the dedupe key is
+    ``(ticker, date)`` — the same symbol on two venues for one day collapses to one row
+    (an identity key would keep two). ``validate_schema`` applies the same OHLCV column
+    contract, so an unknown route cannot be a hole in the column gate either. Falsified by:
+    a fallthrough that drops the row, or a fallback key that lets venues diverge.
+    """
+    route = "01_bronze/not_a_market"
+    for mic, close in (("XNAS", 10.0), ("XNYS", 20.0)):
+        frame = _valid_ohlcv().with_columns(pl.lit(mic).alias("mic"), pl.lit(close).alias("close"))
+        assert writers.upsert_dataset(frame, route, date(2026, 6, 2), lake_dir=tmp_path), mic
+
+    from deltalake import DeltaTable
+
+    written = pl.DataFrame(DeltaTable(str(tmp_path / route)).to_pyarrow_table())
+    assert written.height == 1, "the OHLCV key must collapse one symbol/day, whatever the venue"
+    assert written.select("ticker", "date", "close").rows() == [("AAPL", date(2026, 6, 2), 20.0)]
+
+    assert writers.validate_schema(_valid_ohlcv(), route) is True
+    assert writers.validate_schema(_valid_ohlcv().drop("volume"), route) is False
+
+
+@pytest.mark.parametrize("column", ["ticker", "date", "open", "high", "low", "close", "volume"])
+def test_validate_schema_rejects_a_price_frame_missing_a_required_column(column: str) -> None:
+    """Dropping any required price column refuses the frame, so it can never reach a write."""
+    assert writers.validate_schema(_valid_ohlcv().drop(column), "us_equity") is False
 
 
 def test_upsert_dataset_corporate_actions_partitions_on_ex_date(tmp_path: Path) -> None:
@@ -454,3 +504,138 @@ def test_coverage_proof_upsert_rejects_duplicate_incomplete_and_conflicting_rows
         with patch("equity_lake.storage.delta.LAKE_DIR", scoped):
             assert writers.upsert_dataset(batch, dataset, date(2026, 6, 3), partition_by=["coverage_end"]) is False
         assert not list(scoped.rglob("*.parquet"))
+
+
+def _analyst_ratings_frame(consensus: float = 1.5) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "date": [date(2026, 6, 2)],
+            "period": ["2026-06"],
+            "strong_buy": [2],
+            "buy": [1],
+            "hold": [0],
+            "sell": [0],
+            "strong_sell": [0],
+            "consensus_score": [consensus],
+            "consensus_label": ["strong_buy"],
+            "price_target_mean": [210.0],
+            "price_target_median": [205.0],
+            "price_target_high": [230.0],
+            "price_target_low": [180.0],
+            "price_target_count": [3],
+            "fetched_at": [datetime(2026, 6, 2, 12, 0)],
+        }
+    )
+
+
+def test_analyst_ratings_use_real_pointblank_gate(tmp_path: Path) -> None:
+    with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
+        assert writers.upsert_dataset(_analyst_ratings_frame(), "us_analyst_ratings", date(2026, 6, 2))
+    invalid = _analyst_ratings_frame(consensus=5.0)
+    scoped = tmp_path / "invalid"
+    with patch("equity_lake.storage.delta.LAKE_DIR", scoped):
+        assert writers.upsert_dataset(invalid, "02_silver/analyst_ratings", date(2026, 6, 2)) is False
+    assert not list(scoped.rglob("*.parquet"))
+
+
+def _sec_financials_frame(revenue: float = 1000.0) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "date": [date(2026, 6, 2)],
+            "filing_type": ["10-Q"],
+            "fiscal_year": ["2026"],
+            "fiscal_period": ["Q1"],
+            "revenue": [revenue],
+            "net_income": [-10.0],
+            "total_assets": [5000.0],
+            "stockholders_equity": [2000.0],
+            "shares_outstanding": [100.0],
+            "eps": [-0.1],
+            "roe": [-0.005],
+            "fetched_at": [datetime(2026, 6, 2, 12, 0)],
+        }
+    )
+
+
+def test_sec_financials_use_real_pointblank_gate(tmp_path: Path) -> None:
+    with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
+        assert writers.upsert_dataset(_sec_financials_frame(), "us_sec_financials", date(2026, 6, 2))
+    invalid = _sec_financials_frame(revenue=float("inf"))
+    scoped = tmp_path / "invalid"
+    with patch("equity_lake.storage.delta.LAKE_DIR", scoped):
+        assert writers.upsert_dataset(invalid, "02_silver/sec_financials", date(2026, 6, 2)) is False
+    assert not list(scoped.rglob("*.parquet"))
+
+
+def test_sparse_vendor_optional_columns_do_not_block_structured_writes(tmp_path: Path) -> None:
+    """Vendor-omitted price targets / XBRL concepts are not quality failures."""
+    target_columns = ("price_target_mean", "price_target_median", "price_target_high", "price_target_low")
+    ratings = _analyst_ratings_frame().with_columns([pl.lit(None, dtype=pl.Float64).alias(column) for column in target_columns])
+    financials = _sec_financials_frame().with_columns(
+        [pl.lit(None, dtype=pl.Float64).alias(column) for column in ("capex", "debt_to_equity", "net_margin", "operating_margin")]
+    )
+    assert writers.upsert_dataset(ratings, "us_analyst_ratings", date(2026, 6, 2), lake_dir=tmp_path / "ratings")
+    assert writers.upsert_dataset(financials, "us_sec_financials", date(2026, 6, 2), lake_dir=tmp_path / "financials")
+
+
+def _sparse_structured_frame(market: str, column: str, value: float) -> pl.DataFrame:
+    """Six distinct rows with one populated value in an otherwise-null column."""
+    tickers = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META"]
+    populated = [None] * (len(tickers) - 1) + [value]
+    if market == "us_analyst_ratings":
+        return pl.DataFrame(
+            {
+                "ticker": tickers,
+                "date": [date(2026, 6, 2)] * len(tickers),
+                "consensus_score": [1.5] * len(tickers),
+                column: populated,
+            }
+        )
+    return pl.DataFrame(
+        {
+            "ticker": tickers,
+            "date": [date(2026, 6, 2)] * len(tickers),
+            "filing_type": ["10-Q"] * len(tickers),
+            column: populated,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("market", "column", "invalid_value", "valid_value"),
+    [
+        ("us_analyst_ratings", "price_target_mean", -5.0, 210.0),
+        ("us_sec_financials", "revenue", -1.0, 1000.0),
+    ],
+)
+def test_sparse_optional_column_non_null_value_is_value_checked(
+    tmp_path: Path, market: str, column: str, invalid_value: float, valid_value: float
+) -> None:
+    """A >50%-null vendor column cannot hide a bad value from the pointblank gate."""
+    invalid = _sparse_structured_frame(market, column, invalid_value)
+    assert invalid[column].null_count() / invalid.height > 0.5
+    scoped = tmp_path / "invalid"
+    assert writers.upsert_dataset(invalid, market, date(2026, 6, 2), lake_dir=scoped) is False
+    assert not list(scoped.rglob("*.parquet"))
+
+    valid = _sparse_structured_frame(market, column, valid_value)
+    assert valid[column].null_count() / valid.height > 0.5
+    assert writers.upsert_dataset(valid, market, date(2026, 6, 2), lake_dir=tmp_path / "valid")
+    assert (tmp_path / "valid" / market).exists()
+
+
+def test_article_routes_use_real_pointblank_gate(tmp_path: Path) -> None:
+    frame = pl.DataFrame(
+        {
+            "article_id": [None],
+            "source_type": ["rss"],
+            "source_url": ["https://example.com/1"],
+            "title": ["headline"],
+            "date": [date(2026, 6, 2)],
+        }
+    )
+    with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
+        assert writers.upsert_dataset(frame, "rss_news", date(2026, 6, 2)) is False
+    assert not list(tmp_path.rglob("*.parquet"))

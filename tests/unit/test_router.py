@@ -1,4 +1,18 @@
-"""Tests for ingestion.router market-to-fetcher routing."""
+"""Tests for ingestion.router market-to-fetcher routing.
+
+Judgement on the mocked fetcher classes below: the router's entire observable
+output *is* the fetcher it constructs (``fetch_market_data_with_config`` hands
+that object's frame straight back), so "market string -> correct fetcher class,
+constructed with the correct scope" is the router's public contract, not an
+internal wiring detail. Faking the fetcher class here is therefore the router's
+own seam; asserting it was *called* would not be, so the assertions are on the
+constructed object's identity and scope instead.
+
+What this file deliberately does not do: re-test each fetcher's own parsing.
+That lives with each fetcher, at the vendor boundary.
+"""
+
+from __future__ import annotations
 
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -8,140 +22,146 @@ import pytest
 
 from equity_lake.ingestion.router import fetch_market_data, fetch_market_data_with_config
 
+TRADING_DATE = date(2026, 6, 2)
+
 
 class TestFetchMarketDataUnknownMarket:
     def test_unknown_market_raises(self) -> None:
         """W02/F10: an unknown market fails loudly (mirrors normalize_markets) and
         can never be read as no-data downstream."""
         with pytest.raises(ValueError, match="Unknown market"):
-            fetch_market_data("unknown", date(2026, 6, 2))
+            fetch_market_data("unknown", TRADING_DATE)
 
 
 class TestFetchMarketDataMacro:
-    @patch("equity_lake.sources.macro.MacroFetcher")
-    def test_macro_returns_empty_frame_on_empty(self, mock_fetcher_cls) -> None:
-        """W02/F10: a genuine empty fetch returns the empty frame; no-data is
-        distinguished from failure by the caller and is no longer folded to None."""
-        mock_fetcher = MagicMock()
-        mock_fetcher.fetch.return_value = pl.DataFrame()
-        mock_fetcher_cls.return_value = mock_fetcher
+    @pytest.mark.parametrize(
+        ("frame", "expected_height"),
+        [
+            pytest.param(pl.DataFrame(), 0, id="empty-fetch"),
+            pytest.param(
+                pl.DataFrame(
+                    {
+                        "indicator": ["DGS10"],
+                        "value": [4.5],
+                        "date": [TRADING_DATE],
+                        "source": ["yfinance"],
+                        "updated_at": ["2026-06-02"],
+                    }
+                ),
+                1,
+                id="populated-fetch",
+            ),
+        ],
+    )
+    def test_macro_returns_the_fetcher_frame(self, frame: pl.DataFrame, expected_height: int) -> None:
+        """W02/F10: a genuine empty fetch returns the empty frame, not ``None``;
+        a populated fetch is handed back unchanged."""
+        fetcher = MagicMock()
+        fetcher.fetch.return_value = frame
 
-        result = fetch_market_data("macro", date(2026, 6, 2))
+        with patch("equity_lake.sources.macro.MacroFetcher", return_value=fetcher):
+            result = fetch_market_data("macro", TRADING_DATE)
+
         assert result is not None
-        assert result.is_empty()
-
-    @patch("equity_lake.sources.macro.MacroFetcher")
-    def test_macro_returns_df_on_success(self, mock_fetcher_cls) -> None:
-        df = pl.DataFrame({"indicator": ["DGS10"], "value": [4.5], "date": [date(2026, 6, 2)], "source": ["yfinance"], "updated_at": ["2026-06-02"]})
-        mock_fetcher = MagicMock()
-        mock_fetcher.fetch.return_value = df
-        mock_fetcher_cls.return_value = mock_fetcher
-
-        result = fetch_market_data("macro", date(2026, 6, 2))
-        assert result is not None
-        assert len(result) == 1
+        assert result.height == expected_height
 
 
-class TestFetchMarketDataNewsMissingKey:
-    def test_news_raises_without_api_key(self, monkeypatch) -> None:
+class TestFinnhubMissingKey:
+    @pytest.mark.parametrize("market", ["us_news", "us_social_sentiment"])
+    def test_missing_api_key_raises(self, monkeypatch: pytest.MonkeyPatch, market: str) -> None:
+        """A missing key is a named error at construction, never a skipped market."""
         monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
-        with pytest.raises(OSError, match="FINNHUB_API_KEY"):
-            fetch_market_data("us_news", date(2026, 6, 2))
 
-
-class TestFetchMarketDataSentimentMissingKey:
-    def test_sentiment_raises_without_api_key(self, monkeypatch) -> None:
-        monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
         with pytest.raises(OSError, match="FINNHUB_API_KEY"):
-            fetch_market_data("us_social_sentiment", date(2026, 6, 2))
+            fetch_market_data(market, TRADING_DATE)
 
 
 class TestFetchMarketDataWithFetcherError:
     def test_fetcher_exception_propagates(self) -> None:
         """W02/F10: fetch exceptions keep their root cause instead of becoming None."""
-        mock_fetcher = MagicMock()
-        mock_fetcher.fetch.side_effect = RuntimeError("API down")
-        # MARKET_REGISTRY now holds the factory callables directly, so patch the
-        # registry entry rather than the module-level function object.
+        fetcher = MagicMock()
+        fetcher.fetch.side_effect = RuntimeError("API down")
+        # MARKET_REGISTRY holds the factory callables directly, so the registry
+        # entry is replaced rather than the module-level function object.
         with (
-            patch.dict(
-                "equity_lake.ingestion.router.MARKET_REGISTRY",
-                {"us_equity": lambda **kw: mock_fetcher},
-            ),
+            patch.dict("equity_lake.ingestion.router.MARKET_REGISTRY", {"us_equity": lambda **kw: fetcher}),
             pytest.raises(RuntimeError, match="API down"),
         ):
-            fetch_market_data("us_equity", date(2026, 6, 2))
+            fetch_market_data("us_equity", TRADING_DATE)
 
     def test_schema_rejection_raises_with_market(self) -> None:
         """W02/F10: a schema-rejected frame is a named failure, not a silent None."""
-        mock_fetcher = MagicMock()
-        mock_fetcher.fetch.return_value = pl.DataFrame({"ticker": ["AAPL"]})  # missing OHLCV columns
+        fetcher = MagicMock()
+        fetcher.fetch.return_value = pl.DataFrame({"ticker": ["AAPL"]})  # missing OHLCV columns
         with (
-            patch.dict(
-                "equity_lake.ingestion.router.MARKET_REGISTRY",
-                {"us_equity": lambda **kw: mock_fetcher},
-            ),
+            patch.dict("equity_lake.ingestion.router.MARKET_REGISTRY", {"us_equity": lambda **kw: fetcher}),
             pytest.raises(ValueError, match="us_equity.*schema"),
         ):
-            fetch_market_data("us_equity", date(2026, 6, 2))
+            fetch_market_data("us_equity", TRADING_DATE)
 
 
 # =============================================================================
 # W03/F04: explicit ticker scope reaches every price-market factory
 # =============================================================================
 
+PRICE_FACTORY_TARGETS = [
+    pytest.param("cn_ashare", "equity_lake.sources.cn_hybrid.CNHybridFetcher", ["600000", "000001"], id="cn"),
+    pytest.param("jpx_equity", "equity_lake.sources.jpx.JPXEquityFetcher", ["7203.T"], id="jpx"),
+    pytest.param("krx_equity", "equity_lake.sources.krx.KRXEquityFetcher", ["005930"], id="krx"),
+]
+
 
 class TestExplicitTickerForwarding:
     """The router forwards the exact scoped list to each price-market factory."""
 
-    @patch("equity_lake.sources.cn_hybrid.CNHybridFetcher")
-    def test_cn_factory_forwards_explicit_tickers(self, mock_cls) -> None:
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
-        fetch_market_data_with_config("cn_ashare", date(2026, 6, 2), explicit_tickers=["600000", "000001"])
-        assert mock_cls.call_args.kwargs["tickers"] == ["600000", "000001"]
+    @pytest.mark.parametrize(("market", "fetcher_target", "explicit_tickers"), PRICE_FACTORY_TARGETS)
+    def test_price_factories_forward_explicit_tickers(self, market: str, fetcher_target: str, explicit_tickers: list[str]) -> None:
+        with patch(fetcher_target) as fetcher_class:
+            fetcher_class.return_value.fetch.return_value = pl.DataFrame()
+            fetch_market_data_with_config(market, TRADING_DATE, explicit_tickers=explicit_tickers)
 
-    @patch("equity_lake.sources.hk_sg.HKSGEquityFetcher")
-    def test_hk_sg_factory_splits_by_suffix(self, mock_cls) -> None:
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
-        fetch_market_data_with_config("hk_sg_equity", date(2026, 6, 2), explicit_tickers=["0700.HK", "D05.SI"])
-        assert mock_cls.call_args.kwargs["hk_tickers"] == ["0700.HK"]
-        assert mock_cls.call_args.kwargs["sg_tickers"] == ["D05.SI"]
+        assert fetcher_class.call_args.kwargs["tickers"] == explicit_tickers
 
-    @patch("equity_lake.sources.hk_sg.HKSGEquityFetcher")
-    def test_hk_sg_factory_rejects_ticker_matching_neither_suffix(self, mock_cls) -> None:
+    def test_hk_sg_factory_splits_by_suffix(self) -> None:
+        with patch("equity_lake.sources.hk_sg.HKSGEquityFetcher") as fetcher_class:
+            fetcher_class.return_value.fetch.return_value = pl.DataFrame()
+            fetch_market_data_with_config("hk_sg_equity", TRADING_DATE, explicit_tickers=["0700.HK", "D05.SI"])
+
+        assert fetcher_class.call_args.kwargs["hk_tickers"] == ["0700.HK"]
+        assert fetcher_class.call_args.kwargs["sg_tickers"] == ["D05.SI"]
+
+    def test_hk_sg_factory_rejects_ticker_matching_neither_suffix(self) -> None:
         """W03/F04: an unknown HK/SG suffix is rejected, never silently dropped."""
-        with pytest.raises(ValueError, match="unrecognized: AAPL"):
-            fetch_market_data_with_config("hk_sg_equity", date(2026, 6, 2), explicit_tickers=["AAPL"])
-        mock_cls.assert_not_called()
+        with patch("equity_lake.sources.hk_sg.HKSGEquityFetcher") as fetcher_class:
+            with pytest.raises(ValueError, match="unrecognized: AAPL"):
+                fetch_market_data_with_config("hk_sg_equity", TRADING_DATE, explicit_tickers=["AAPL"])
 
-    @patch("equity_lake.sources.jpx.JPXEquityFetcher")
-    def test_jpx_factory_forwards_explicit_tickers(self, mock_cls) -> None:
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
-        fetch_market_data_with_config("jpx_equity", date(2026, 6, 2), explicit_tickers=["7203.T"])
-        assert mock_cls.call_args.kwargs["tickers"] == ["7203.T"]
+            fetcher_class.assert_not_called()
 
-    @patch("equity_lake.sources.krx.KRXEquityFetcher")
-    def test_krx_factory_forwards_explicit_tickers(self, mock_cls) -> None:
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
-        fetch_market_data_with_config("krx_equity", date(2026, 6, 2), explicit_tickers=["005930"])
-        assert mock_cls.call_args.kwargs["tickers"] == ["005930"]
 
-    @patch("equity_lake.sources.news.FinnhubNewsFetcher")
-    def test_empty_explicit_list_is_not_broadened(self, mock_cls, monkeypatch) -> None:
+class TestExplicitTickerScope:
+    """An explicit scope is used verbatim; only ``None`` means "default universe"."""
+
+    def test_empty_explicit_list_is_not_broadened(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """W03/F04: an explicit empty list must not fall back to the default universe."""
         from equity_lake.core.config import TickerConfig
 
         monkeypatch.setenv("FINNHUB_API_KEY", "test-key")
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
-        fetch_market_data_with_config("us_news", date(2026, 6, 2), explicit_tickers=[], ticker_config=TickerConfig())
-        assert mock_cls.call_args.kwargs["tickers"] == []
 
-    @patch("equity_lake.sources.news.FinnhubNewsFetcher")
-    def test_none_explicit_list_uses_default_universe(self, mock_cls, monkeypatch) -> None:
+        with patch("equity_lake.sources.news.FinnhubNewsFetcher") as mocked:
+            mocked.return_value.fetch.return_value = pl.DataFrame()
+            fetch_market_data_with_config("us_news", TRADING_DATE, explicit_tickers=[], ticker_config=TickerConfig())
+
+        assert mocked.call_args.kwargs["tickers"] == []
+
+    def test_none_explicit_list_uses_default_universe(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from equity_lake.core.config import TickerConfig
 
         monkeypatch.setenv("FINNHUB_API_KEY", "test-key")
-        mock_cls.return_value.fetch.return_value = pl.DataFrame()
         config = TickerConfig()
-        fetch_market_data_with_config("us_news", date(2026, 6, 2), explicit_tickers=None, ticker_config=config)
-        assert mock_cls.call_args.kwargs["tickers"] == config.get_tickers_for_market("us", active_only=True)[:100]
+
+        with patch("equity_lake.sources.news.FinnhubNewsFetcher") as fetcher_class:
+            fetcher_class.return_value.fetch.return_value = pl.DataFrame()
+            fetch_market_data_with_config("us_news", TRADING_DATE, explicit_tickers=None, ticker_config=config)
+
+        assert fetcher_class.call_args.kwargs["tickers"] == config.get_tickers_for_market("us", active_only=True)[:100]

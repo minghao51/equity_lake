@@ -1,15 +1,30 @@
-"""Retry events include bounded diagnostics and never exception text."""
+"""Retry events carry bounded diagnostics and never exception text.
 
-from unittest.mock import MagicMock
+These are security invariants, not log-format tests: a provider message or a
+credential-bearing URL that reaches a retry log line has leaked. Each test
+therefore captures the *rendered* structlog output and searches all of it.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from typing import Any
 
 import httpx
+from structlog.testing import capture_logs
 
 from equity_lake.core.retry import build_retry_decorator
 
 
-def test_retry_logs_type_attempt_and_wait_without_exception_message() -> None:
+def _render(logs: Sequence[Any]) -> str:
+    """Render captured events the way a log sink would receive them."""
+    return json.dumps(logs, default=str)
+
+
+def test_retry_never_renders_the_exception_message() -> None:
+    """A retrying vendor call must not put its message (a token) on a log line."""
     secret = "synthetic-provider-token-unique"
-    logger = MagicMock()
     calls = 0
 
     def fail_once() -> str:
@@ -24,23 +39,25 @@ def test_retry_logs_type_attempt_and_wait_without_exception_message() -> None:
         wait_multiplier=0,
         wait_min=0,
         retry_on=ValueError,
-        log=logger,
     )(fail_once)
-    assert retrying_call() == "ok"
-    logger.warning.assert_called_once()
-    args, fields = logger.warning.call_args
-    assert args == ("retrying",)
-    assert set(fields) == {"error_type", "status_code", "attempt", "wait_seconds"}
-    assert fields == {"error_type": "ValueError", "status_code": None, "attempt": 1, "wait_seconds": 0.0}
-    assert secret not in repr(logger.warning.call_args)
+
+    with capture_logs() as logs:
+        assert retrying_call() == "ok"
+
+    rendered = _render(logs)
+    assert logs, "a retried attempt must emit an event"
+    assert secret not in rendered
+    assert "provider rejected" not in rendered
+    # Bounded diagnostics survive: the exception *type* is what operators get.
+    assert [entry.get("error_type") for entry in logs] == ["ValueError"]
 
 
-def test_retry_logs_http_status_without_credential_bearing_url() -> None:
+def test_retry_never_renders_the_credential_bearing_url() -> None:
+    """The HTTP status is logged; the URL carrying the token is not."""
     secret = "synthetic-retry-token-unique"
     request = httpx.Request("GET", f"https://example.test/data?token={secret}")
     response = httpx.Response(503, request=request)
     provider_error = httpx.HTTPStatusError("request failed", request=request, response=response)
-    logger = MagicMock()
     calls = 0
 
     def fail_once() -> str:
@@ -55,12 +72,13 @@ def test_retry_logs_http_status_without_credential_bearing_url() -> None:
         wait_multiplier=0,
         wait_min=0,
         retry_on=httpx.HTTPStatusError,
-        log=logger,
     )(fail_once)
-    assert retrying_call() == "ok"
-    fields = logger.warning.call_args.kwargs
-    assert fields["error_type"] == "HTTPStatusError"
-    assert fields["status_code"] == 503
-    assert fields["attempt"] == 1
-    assert fields["wait_seconds"] == 0.0
-    assert secret not in repr(logger.warning.call_args)
+
+    with capture_logs() as logs:
+        assert retrying_call() == "ok"
+
+    rendered = _render(logs)
+    assert logs
+    assert secret not in rendered
+    assert "example.test" not in rendered
+    assert [(entry.get("error_type"), entry.get("status_code")) for entry in logs] == [("HTTPStatusError", 503)]

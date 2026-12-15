@@ -167,12 +167,6 @@ class TestProcessingFailure:
 class TestReplayDiagnostics:
     """No-work, failure, and success outcomes remain distinguishable."""
 
-    def test_empty_bronze_reports_no_work(self, tmp_path: Path) -> None:
-        diagnostics: dict[str, Any] = {}
-        result = _call(pl.DataFrame(), lambda _frame: pl.DataFrame(), diagnostics, tmp_path)
-        assert result is False
-        assert diagnostics["mode"] == "no_bronze_data"
-
     def test_all_already_processed_reports_planned_skip(self, bronze_df: pl.DataFrame, tmp_path: Path) -> None:
         diagnostics: dict[str, Any] = {}
         result = _call(

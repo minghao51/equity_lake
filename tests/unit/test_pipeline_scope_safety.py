@@ -11,9 +11,7 @@ from equity_lake import pipeline
 from equity_lake.core.config import MarketConfig, TickerConfig, TickerMetadata
 from equity_lake.core.instruments import InstrumentIdentityError, InstrumentKey
 from equity_lake.ingestion.types import SourceOutcome, SourceStatus
-from equity_lake.pipeline import _resolve_configured_tickers, execute_eod_pipeline
-
-_HK_SG_TICKERS = ["0700.HK", "0005.HK", "C6L.SI"]
+from equity_lake.pipeline import execute_eod_pipeline
 
 
 def _ticker_config() -> TickerConfig:
@@ -37,12 +35,6 @@ def _ticker_config() -> TickerConfig:
             ),
         }
     )
-
-
-def test_configured_hk_sg_symbol_projection_preserves_cross_exchange_collision() -> None:
-    config = _ticker_config()
-
-    assert _resolve_configured_tickers(["hk_sg_equity"], config) == [*_HK_SG_TICKERS, "0700.HK"]
 
 
 def test_hk_sg_plan_uses_each_instrument_exchange_session(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,7 +109,29 @@ def test_fully_closed_hk_sg_session_skips_features_and_ml(monkeypatch: pytest.Mo
         assert results[stage]["reason"] == "not_scheduled_scope"
 
 
+def _us_news_config() -> TickerConfig:
+    """Config with one US instrument, so an explicit ``AAPL`` scope resolves."""
+    return TickerConfig(
+        markets={
+            "us": MarketConfig(
+                currency="USD",
+                tickers=[TickerMetadata(symbol="AAPL", name="Apple", exchange="NASDAQ", sector="Tech")],
+            )
+        }
+    )
+
+
 def test_pipeline_passes_explicit_source_date_market_instrument_scopes_to_both_processors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both enrichment processors receive the exact date/market/instrument scope.
+
+    Driven through ``execute_eod_pipeline`` (the public entry point) instead of the
+    private ``_run_ingestion_stage``, and asserted on the recorded ingestion outcome
+    as well as the scopes the processors received.
+
+    ``run_daily_ingestion`` is stubbed because it is the vendor fan-out boundary (the
+    four requested markets would otherwise fetch from live providers); the two
+    processors are stubbed because they are the paid-LLM boundary.
+    """
     from equity_lake.ingestion import bronze_silver, sec_processor
 
     captured_articles: list[Any] = []
@@ -142,25 +156,31 @@ def test_pipeline_passes_explicit_source_date_market_instrument_scopes_to_both_p
     monkeypatch.setattr(bronze_silver, "process_bronze_to_silver", fake_article)
     monkeypatch.setattr(sec_processor, "process_sec_bronze_to_silver", fake_sec)
 
-    stage, _ = pipeline._run_ingestion_stage(
-        trading_date=date(2026, 10, 17),
-        markets=["rss_news", "stocktwits_messages", "sec_filings_fulltext"],
-        dry_run=False,
-        ticker_config=_ticker_config(),
-        filters=None,
-        explicit_tickers=["AAPL"],
+    results = execute_eod_pipeline(
+        trading_date=date(2026, 10, 16),  # A US session, so the instrument scope is scheduled.
+        markets=["us_equity", "rss_news", "stocktwits_messages", "sec_filings_fulltext"],
+        tickers=["AAPL"],
+        ticker_config=_us_news_config(),
+        skip_features=True,
+        skip_ml=True,
     )
 
     assert [scope.source for scope in captured_articles] == ["rss", "stocktwits"]
+    assert [scope.source for scope in captured_sec] == ["sec_filing"]
     for scope in (*captured_articles, *captured_sec):
-        assert scope.trading_date == date(2026, 10, 17)
+        assert scope.trading_date == date(2026, 10, 16)
         assert scope.market == "us_equity"
         assert "AAPL" in scope.instruments
-    assert captured_sec[0].source == "sec_filing"
-    assert stage["bronze_to_silver"]["success"] is True
-    assert stage["bronze_to_silver"]["skipped"] is True
-    assert stage["bronze_to_silver"]["reason"] == "paid_processing_disabled"
-    assert stage["sec_to_silver"]["reason"] == "paid_processing_disabled"
+
+    bronze_stage = results["ingestion"]["bronze_to_silver"]
+    assert set(bronze_stage["sources"]) == {"rss_news", "stocktwits_messages"}
+    for source_stage in bronze_stage["sources"].values():
+        assert source_stage["success"] is True
+        assert source_stage["skipped"] is True
+        assert source_stage["reason"] == "paid_processing_disabled"
+    assert bronze_stage["skipped"] is True
+    assert bronze_stage["reason"] == "paid_processing_disabled"
+    assert results["ingestion"]["sec_to_silver"]["reason"] == "paid_processing_disabled"
 
 
 def test_explicit_hk_sg_tickers_remain_explicit_and_deduplicated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -320,7 +340,7 @@ def test_synthetic_normal_pipeline_preserves_provider_identity_through_ml(monkey
             self.frame = frame
 
         def fetch(self, trading_date: date) -> pl.DataFrame:
-            return cast(pl.DataFrame, self._attach_source_identity(self.frame))
+            return self._attach_source_identity(self.frame)
 
     source_alias = {"us_equity": "us", "cn_ashare": "cn", "krx_equity": "krx", "hk_sg_equity": "hk_sg", "jpx_equity": "jpx"}
     for market, frame in provider_frames.items():
@@ -377,7 +397,7 @@ def test_synthetic_normal_pipeline_preserves_provider_identity_through_ml(monkey
     actual_price_validation = PriceDataSchema.validate
 
     def record_price_validation(frame: pl.DataFrame) -> pl.DataFrame:
-        validated = cast(pl.DataFrame, actual_price_validation(frame))
+        validated = actual_price_validation(frame)
         pointblank_market_batches.append(set(validated["market"].unique().to_list()))
         return validated
 

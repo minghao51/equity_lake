@@ -1,7 +1,5 @@
 """Regression tests for price forecasting model selection."""
 
-import hashlib
-import json
 from datetime import date
 from pathlib import Path
 from runpy import run_path
@@ -104,6 +102,18 @@ def _install_training_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(PriceForecaster, "load_features", _fake_load_features)
 
 
+def _install_frame(monkeypatch: pytest.MonkeyPatch, frame: pd.DataFrame) -> None:
+    """Point every forecaster path at *frame* instead of the lake."""
+
+    def _fake_load_features(
+        self: object, ticker: str | InstrumentKey, start_date: date, end_date: date, *, require_available_by: date | None = None
+    ) -> pd.DataFrame:
+        return frame
+
+    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
+    monkeypatch.setattr(PriceForecaster, "load_features", _fake_load_features)
+
+
 def test_backtest_handles_null_target_on_final_row(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A1 (handoff 08): the DAG target (``next_day_return > 0`` via shift(-1)) is
     null on the final features row; ``backtest()`` must drop null-target rows
@@ -137,41 +147,58 @@ def test_backtest_handles_null_target_on_final_row(monkeypatch: pytest.MonkeyPat
 
 
 def test_backtest_fits_with_training_scale_pos_weight(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A3 (handoff 08): ``backtest()`` retrains must use the same
-    ``scale_pos_weight`` semantics as ``train_model`` (class-weighted fit),
-    not an unweighted estimator."""
-    from equity_lake.ml.backends import build_estimator as real_build_estimator
+    """A3 (handoff 08): ``backtest()`` refits must be class-weighted exactly like
+    ``train_model`` — every fit, in both paths, supplies the inverse class frequency
+    of the labels it is actually fitting, not an unweighted (``1.0``) estimator.
 
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
+    Parity is asserted against the shared rule (``compute_class_weights``) rather
+    than a hardcoded ``2.5``, so a refactor of the fit seam keeps a real contract.
+    """
+    from equity_lake.ml.backends import build_estimator as real_build_estimator
+    from equity_lake.ml.backends import fit_estimator as real_fit_estimator
+    from equity_lake.ml.trainer import compute_class_weights
 
     frame = _make_training_frame("AAPL", periods=40)
-    # Imbalanced: positive only every 4th day -> fit slice (rows 0..6) has
-    # 2 positives / 5 negatives -> scale_pos_weight = 5 / 2 = 2.5.
+    # Imbalanced 1-in-4 positives, so an unweighted fit is distinguishable from the
+    # weighted one and every fit slice carries both classes.
     frame["next_day_return"] = [0.01 if i % 4 == 0 else -0.01 for i in range(len(frame))]
+    _install_frame(monkeypatch, frame)
 
-    def _fake_load_features(
-        self: object, ticker: str | InstrumentKey, start_date: date, end_date: date, *, require_available_by: date | None = None
-    ) -> pd.DataFrame:
-        return frame
-
-    monkeypatch.setattr(PriceForecaster, "load_features", _fake_load_features)
-
-    recorded: list[float | None] = []
+    fitted: list[tuple[float | None, pl.Series]] = []
+    supplied: dict[str, float | None] = {"scale_pos_weight": None}
 
     def _recording_build_estimator(backend: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
-        recorded.append(kwargs.get("scale_pos_weight"))
+        supplied["scale_pos_weight"] = kwargs.get("scale_pos_weight")
         return real_build_estimator(backend, params, **kwargs)
 
+    def _recording_fit_estimator(model: Any, X: Any, y: Any, **kwargs: Any) -> Any:
+        fitted.append((supplied["scale_pos_weight"], pl.Series("target", y)))
+        return real_fit_estimator(model, X, y, **kwargs)
+
     monkeypatch.setattr("equity_lake.ml.forecasting.build_estimator", _recording_build_estimator)
+    monkeypatch.setattr("equity_lake.ml.forecasting.fit_estimator", _recording_fit_estimator)
 
     forecaster = PriceForecaster(model_dir=str(tmp_path))
     try:
-        forecaster.backtest("AAPL", date(2024, 1, 1), date(2024, 2, 28), train_window=10)
+        forecaster.train_model("AAPL", date(2024, 1, 1), date(2024, 2, 28), max_model_age_days=0, train_window=10)
+        training_fits = len(fitted)
+        assert training_fits == 1, "train_model fits once outside hyperparameter tuning"
 
-        assert recorded, "backtest() must construct its estimator via build_estimator"
-        assert recorded[0] == pytest.approx(2.5)
+        metadata = forecaster.load_training_metadata("AAPL", date(2024, 2, 28))
+        assert metadata is not None
+
+        forecaster.backtest("AAPL", date(2024, 1, 1), date(2024, 2, 28), train_window=10)
     finally:
         forecaster.close()
+
+    assert len(fitted) > training_fits, "backtest must refit at least once"
+    for scale_pos_weight, labels in fitted:
+        assert scale_pos_weight is not None, "an unfitted/absent class weight is the unweighted-estimator bug"
+        assert scale_pos_weight == pytest.approx(compute_class_weights(labels)["scale_pos_weight"])
+        assert scale_pos_weight > 1.0, "3:1 negative-to-positive labels must not be fit unweighted"
+
+    # The operator-visible record of the training fit agrees with what was fitted.
+    assert metadata["class_balance"]["scale_pos_weight"] == pytest.approx(fitted[0][0])
 
 
 def test_backtest_predicts_with_optimized_threshold(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -227,90 +254,88 @@ def test_backtest_predicts_with_optimized_threshold(monkeypatch: pytest.MonkeyPa
         forecaster.close()
 
 
-def test_tune_hyperparameters_raises_when_no_purged_fold_fits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A2 (handoff 08): short history must raise a clear error advising a longer
-    window — the old code silently fell back to unpurged ``KFold(2)``, leaking
-    test data into hyperparameter tuning exactly when history is shortest."""
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
+def test_tuning_refuses_when_short_history_fits_no_purged_fold(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A2 (handoff 08): tuning on a short window must fail, not fall back.
+
+    The old code silently fell back to unpurged ``KFold(2)``, leaking test data
+    into hyperparameter selection exactly when history is shortest. Driven through
+    ``train_model`` so the refusal is the public behaviour, and the failed run must
+    leave no artifact behind.
+    """
+    _install_frame(monkeypatch, _make_training_frame("AAPL"))
 
     forecaster = PriceForecaster(model_dir=str(tmp_path))
     try:
-        x_train = pl.DataFrame({"f1": [float(i) for i in range(50)], "f2": [float(i % 7) for i in range(50)]})
-        y_train = pl.Series("target", [i % 2 for i in range(50)], dtype=pl.Int64)
-
         with pytest.raises(ValueError, match="purged walk-forward fold"):
-            forecaster._tune_hyperparameters(
-                x_train,
-                y_train,
+            forecaster.train_model(
+                "AAPL",
+                date(2024, 1, 1),
+                date(2024, 4, 30),
+                tune_hyperparams=True,
+                max_model_age_days=0,
                 train_window=252,
                 test_window=21,
                 embargo_window=1,
-                label_horizon_days=1,
             )
+        assert list(tmp_path.glob("*.pkl")) == []
+        assert forecaster.last_training_summary() is None
     finally:
         forecaster.close()
 
 
-def test_get_feature_columns_excludes_labels_and_barriers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_trained_feature_list_excludes_labels_and_barriers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Feature columns must never include the label or triple-barrier bookkeeping.
 
     Regression test for a label-leakage bug where ``NON_FEATURE_COLUMNS`` omitted
     ``target`` / ``barrier_start_idx`` / ``barrier_end_idx``, causing the model to
-    train on its own labels.
+    train on its own labels. Asserted through the persisted ``metadata["features"]``
+    that inference compatibility is checked against, not the private selector.
     """
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
     frame = _make_training_frame("AAPL")
     frame["target"] = 1
     frame["barrier_start_idx"] = 0
     frame["barrier_end_idx"] = 5
+    _install_frame(monkeypatch, frame)
 
-    forecaster = PriceForecaster(model_dir=str(tmp_path))
-    features = forecaster._get_feature_columns(frame)
-
-    assert "target" not in features
-    assert "barrier_start_idx" not in features
-    assert "barrier_end_idx" not in features
-    # Genuine features must still be selected.
-    assert "rsi_14" in features
-    assert "macd" in features
-
-
-def test_resolve_model_path_uses_latest_model_not_after_target_date(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Historical inference should not pick a model trained in the future."""
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
     forecaster = PriceForecaster(model_dir=str(tmp_path))
     try:
-        instrument = InstrumentKey(market="us_equity", mic="XNAS", symbol="AAPL")
-        artifacts = [
-            forecaster._build_model_filename(instrument, date(2026, 5, 1)),
-            forecaster._build_model_filename(instrument, date(2026, 6, 1)),
-            forecaster._build_model_filename(instrument, date(2026, 7, 1)),
-        ]
-        actual_refit_dates = [date(2026, 5, 1), date(2026, 6, 20), date(2026, 6, 1)]
-        for filename, refit_boundary in zip(artifacts, actual_refit_dates, strict=True):
-            path = tmp_path / filename
-            path.write_bytes(b"synthetic")
-            path.with_suffix(".training_metadata.json").write_text(
-                json.dumps(
-                    {
-                        "identity_schema_version": IDENTITY_SCHEMA_VERSION,
-                        "instrument": instrument.model_dump(mode="json"),
-                        "ticker": instrument.symbol,
-                        "provenance_version": 3,
-                        "artifact_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                        "model_mode": "v1_direction",
-                        "backend": "xgboost",
-                        "model_file": path.name,
-                        "trained_on": str(refit_boundary),
-                        "refit_boundary": str(refit_boundary),
-                    }
-                )
-            )
+        forecaster.train_model("AAPL", date(2024, 1, 1), date(2024, 4, 19), max_model_age_days=0)
+        metadata = forecaster.load_training_metadata("AAPL", date(2024, 4, 19))
+        assert metadata is not None
 
-        resolved = forecaster._resolve_model_path(instrument, date(2026, 6, 15))
+        features = metadata["features"]
+        assert set(features).isdisjoint({"target", "barrier_start_idx", "barrier_end_idx", "next_day_return", "label_available_date"})
+        # Genuine features must still be selected.
+        assert {"rsi_14", "macd"}.issubset(features)
+    finally:
+        forecaster.close()
 
-        assert resolved is not None
-        assert resolved.name == artifacts[2]
+
+def test_predict_selects_the_newest_artifact_not_after_the_prediction_date(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Historical inference must pick the newest artifact whose refit boundary is
+    not after the prediction date, not the newest file on disk.
+
+    Selection among several *valid* artifacts is covered nowhere else, so this
+    drives the public ``predict`` and reads the choice back from the payload's own
+    verified provenance fields.
+    """
+    _install_frame(monkeypatch, _make_training_frame("AAPL"))
+
+    forecaster = PriceForecaster(model_dir=str(tmp_path))
+    try:
+        for end_date in (date(2024, 2, 1), date(2024, 3, 1), date(2024, 3, 15)):
+            forecaster.train_model("AAPL", date(2024, 1, 1), end_date, max_model_age_days=0)
+        assert len(list(tmp_path.glob("*.pkl"))) == 3
+
+        as_of = date(2024, 3, 6)
+        prediction = forecaster.predict("AAPL", as_of, max_model_age_days=7)
+
+        assert prediction["date"] == as_of
+        assert prediction["model_trained_at"] == date(2024, 3, 1)
+        assert prediction["model_trained_at"] < date(2024, 3, 15), "the newest artifact is a future model for this date"
+        assert str(date(2024, 3, 1)) in prediction["model_version"]
+        assert prediction["model_age_days"] == (as_of - date(2024, 3, 1)).days
+        assert prediction["threshold_source"] == "stored_optimized"
     finally:
         forecaster.close()
 
@@ -432,49 +457,6 @@ def test_train_model_zero_fold_validation_blames_the_window(monkeypatch: pytest.
         forecaster.close()
 
 
-def test_v2_meta_label_training_frame_uses_candidate_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
-    forecaster = PriceForecaster(
-        model_dir=str(tmp_path),
-        model_mode="v2_meta_label",
-        ml_config={"candidate_strategies": [{"name": "momentum", "lookback_days": 3, "buy_threshold": 0.0, "sell_threshold": -1.0}]},
-    )
-    try:
-        dates = pd.date_range("2024-01-01", periods=10, freq="B")
-        df = pd.DataFrame(
-            {
-                "market": ["us_equity"] * len(dates),
-                "mic": ["XNAS"] * len(dates),
-                "symbol": ["AAPL"] * len(dates),
-                "identity_schema_version": [IDENTITY_SCHEMA_VERSION] * len(dates),
-                "ticker": ["AAPL"] * len(dates),
-                "date": dates,
-                "open": [100, 101, 102, 103, 104, 105, 106, 107, 108, 109],
-                "high": [101, 102, 103, 104, 105, 108, 109, 110, 111, 112],
-                "low": [99, 100, 101, 102, 103, 104, 105, 106, 107, 108],
-                "close": [100, 101, 102, 103, 104, 107, 108, 109, 110, 111],
-                "volume": [1_000_000] * len(dates),
-                "feature_schema_version": [FEATURE_SCHEMA_VERSION] * len(dates),
-                "price_adjustment_version": [PRICE_ADJUSTMENT_VERSION] * len(dates),
-                "availability_schema_version": [AVAILABILITY_SCHEMA_VERSION] * len(dates),
-                "volatility_20": [0.02] * len(dates),
-                "next_day_return": [0.01] * len(dates),
-                "rsi_14": [55.0] * len(dates),
-                "macd": [0.2] * len(dates),
-            }
-        )
-        df = cast(pd.DataFrame, _with_action_proof(df))
-
-        training_df = forecaster._prepare_training_frame(df)
-
-        assert not training_df.is_empty()
-        assert "candidate_source" in training_df.columns
-        assert "meta_label" in training_df.columns
-        assert set(training_df["candidate_source"].to_list()) == {"momentum"}
-    finally:
-        forecaster.close()
-
-
 def test_candidate_generation_deduplicates_mixed_strategy_events() -> None:
     dates = pd.date_range("2024-01-01", periods=6, freq="B")
     df = pd.DataFrame(
@@ -515,7 +497,18 @@ def test_candidate_generation_returns_empty_when_no_candidates() -> None:
     assert candidates.is_empty()
 
 
-def test_triple_barrier_uses_low_volatility_floor() -> None:
+@pytest.mark.parametrize(
+    ("volatility", "expected_upper", "expected_lower"),
+    [(0.0, 0.0075, 0.005), (0.02, 0.03, 0.02)],
+    ids=["floor-below-minimum", "above-floor"],
+)
+def test_triple_barrier_uses_low_volatility_floor(volatility: float, expected_upper: float, expected_lower: float) -> None:
+    """A zero low-volatility reading must not collapse the barrier to zero width.
+
+    ``max(volatility_20, 0.005)`` is the floor; the above-floor case proves the
+    floor is a floor and not a constant that ignores the measured volatility.
+    Expected values are products of a float, so they are compared approximately.
+    """
     dates = pd.date_range("2024-01-01", periods=4, freq="B")
     full_df = _with_action_proof(
         pd.DataFrame(
@@ -531,7 +524,7 @@ def test_triple_barrier_uses_low_volatility_floor() -> None:
                 "close": [100.0, 100.6, 101.1, 101.5],
                 "price_adjustment_version": [PRICE_ADJUSTMENT_VERSION] * len(dates),
                 "availability_schema_version": [AVAILABILITY_SCHEMA_VERSION] * len(dates),
-                "volatility_20": [0.0, 0.0, 0.0, 0.0],
+                "volatility_20": [volatility] * len(dates),
             }
         )
     )
@@ -560,8 +553,8 @@ def test_triple_barrier_uses_low_volatility_floor() -> None:
         sl_mult=1.0,
     )
 
-    assert labeled["upper_barrier_return"][0] == 0.0075
-    assert labeled["lower_barrier_return"][0] == 0.005
+    assert labeled["upper_barrier_return"][0] == pytest.approx(expected_upper)
+    assert labeled["lower_barrier_return"][0] == pytest.approx(expected_lower)
 
 
 def test_train_model_handles_sparse_optional_feature_columns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -762,48 +755,42 @@ def test_class_balance_recorded_in_metadata(monkeypatch: pytest.MonkeyPatch, tmp
         forecaster.close()
 
 
-def test_optimized_threshold_recorded_in_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Validation set with clear class separation should produce a non-default threshold."""
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
+@pytest.mark.parametrize("validation_tail", ["mixed", "single_class"], ids=["mixed-tail", "single-class-tail"])
+def test_optimized_threshold_recorded_in_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, validation_tail: str) -> None:
+    """The recorded threshold must be *measured* on the validation tail, and used.
 
-    def _fake_load(
-        self: object, ticker: str | InstrumentKey, start_date: date, end_date: date, *, require_available_by: date | None = None
-    ) -> pd.DataFrame:
-        frame = _make_training_frame(str(ticker), periods=120)
-        return frame
+    A bound like ``0.1 <= threshold <= 0.9`` also passes for the default ``0.5``,
+    so it cannot detect "optimisation never ran". This asserts the opposite: the
+    value is recorded under ``stored_optimized`` (never the fallback), and it
+    responds to the one input that should move it — the class balance of the
+    validation tail, where a single-class tail has no f1 to optimise.
+    """
+    frame = _make_training_frame("AAPL", periods=120)
+    if validation_tail == "single_class":
+        # Rows 95+ are the 20% validation tail (119 labelled rows -> split at 95).
+        frame["next_day_return"] = [0.01 if (i < 95 and i % 3 == 0) else -0.01 for i in range(len(frame))]
+    _install_frame(monkeypatch, frame)
 
-    monkeypatch.setattr(PriceForecaster, "load_features", _fake_load)
     forecaster = PriceForecaster(model_dir=str(tmp_path))
     try:
-        forecaster.train_model("AAPL", date(2024, 1, 1), date(2024, 6, 30), max_model_age_days=0)
-        metadata = forecaster.load_training_metadata("AAPL", date(2024, 6, 30))
+        as_of = frame["date"].iloc[-1].date()
+        forecaster.train_model("AAPL", date(2024, 1, 1), as_of, max_model_age_days=0)
+        metadata = forecaster.load_training_metadata("AAPL", as_of)
         assert metadata is not None
-        assert "optimized_threshold" in metadata
-        assert 0.1 <= metadata["optimized_threshold"] <= 0.9
-    finally:
-        forecaster.close()
+        threshold = metadata["optimized_threshold"]
 
+        assert 0.0 <= threshold <= 1.0
+        prediction = forecaster.predict("AAPL", as_of, max_model_age_days=0)
+        assert prediction["threshold_source"] == "stored_optimized", "the optimiser's value must be recorded, not the 0.5 fallback"
+        assert prediction["threshold_used"] == pytest.approx(threshold)
+        assert prediction["prediction"] == int(prediction["probability"] >= threshold)
 
-def test_shap_feature_importance_recorded_when_shap_available(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """If SHAP is installed, training metadata should include top features."""
-    monkeypatch.setattr("equity_lake.ml.feature_loader.FeatureLoader.__init__", _noop_feature_loader_init)
-
-    def _fake_load(
-        self: object, ticker: str | InstrumentKey, start_date: date, end_date: date, *, require_available_by: date | None = None
-    ) -> pd.DataFrame:
-        return _make_training_frame(str(ticker), periods=120)
-
-    monkeypatch.setattr(PriceForecaster, "load_features", _fake_load)
-    forecaster = PriceForecaster(model_dir=str(tmp_path))
-    try:
-        forecaster.train_model("AAPL", date(2024, 1, 1), date(2024, 6, 30), max_model_age_days=0)
-        metadata = forecaster.load_training_metadata("AAPL", date(2024, 6, 30))
-        assert metadata is not None
-        if metadata.get("shap_feature_importance") is not None:
-            importance = metadata["shap_feature_importance"]
-            assert isinstance(importance, dict)
-            assert all(isinstance(v, float) for v in importance.values())
-            values = list(importance.values())
-            assert values == sorted(values, reverse=True)
+        if validation_tail == "single_class":
+            # No positive/negative mix in the tail => no f1 to maximise => the
+            # documented default, recorded explicitly.
+            assert threshold == pytest.approx(0.5)
+        else:
+            # With a mixed tail the f1 grid search beats the 0.5 default.
+            assert threshold != pytest.approx(0.5)
     finally:
         forecaster.close()

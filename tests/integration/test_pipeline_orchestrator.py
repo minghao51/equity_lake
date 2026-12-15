@@ -5,22 +5,51 @@
 # mypy: disable-error-code="no-untyped-def,import-untyped"
 
 from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
 
 from equity_lake.core.config import TickerConfig
 from equity_lake.core.dates import resolve_trading_date
 from equity_lake.features import NoFeatureHistoryError
 from equity_lake.ingestion.types import SourceOutcome, SourceStatus
-from equity_lake.pipeline import _backfill_feature_history, execute_eod_pipeline
+from equity_lake.pipeline import execute_eod_pipeline
 
 _WRITTEN = SourceOutcome(SourceStatus.WRITTEN)
 _FAILED = SourceOutcome(SourceStatus.FAILED)
 
 
-def _backfill_result(total: int = 1, **overrides):
+def _redirect_pipeline_storage_roots(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
+    """Point every storage-root constant the pipeline's three stages read at ``root``.
+
+    Each stage module bound its own copy of the constant at import time
+    (``from equity_lake.core.paths import LAKE_DIR``), so patching
+    ``equity_lake.core.paths`` alone redirects nothing. The lake root the writers
+    resolve through is ``equity_lake.storage.delta.LAKE_DIR``; the rest are the
+    per-stage readers plus the ``ensure_dirs`` targets of ``core.paths``.
+
+    Redirecting a storage root is faking the filesystem boundary; no production
+    function is replaced.
+    """
+    lake = root / "lake"
+    monkeypatch.setattr("equity_lake.core.paths.LAKE_DIR", lake)
+    monkeypatch.setattr("equity_lake.core.paths.DATA_DIR", root)
+    monkeypatch.setattr("equity_lake.core.paths.LOGS_DIR", root / "logs")
+    monkeypatch.setattr("equity_lake.core.paths.MODELS_DIR", root / "models")
+    monkeypatch.setattr("equity_lake.storage.delta.LAKE_DIR", lake)
+    monkeypatch.setattr("equity_lake.ingestion.orchestrator.LAKE_DIR", lake)
+    monkeypatch.setattr("equity_lake.features.engineering.LAKE_DIR", lake)
+    monkeypatch.setattr("equity_lake.ml.feature_loader.LAKE_DIR", lake)
+    monkeypatch.setattr("equity_lake.validation.profiling.PROFILES_DIR", root / "profiles")
+    return lake
+
+
+def _backfill_result(total: int = 1, **overrides: Any):
     """Build a BackfillResult for tests that monkeypatch backfill_date_range."""
     from equity_lake.ingestion.backfill import BackfillResult
 
-    fields = {
+    fields: dict[str, Any] = {
         "start_date": date(2023, 9, 4),
         "end_date": date(2024, 1, 2),
         "markets": ("us_equity",),
@@ -37,48 +66,36 @@ def _backfill_result(total: int = 1, **overrides):
     return BackfillResult(**fields)
 
 
-def test_execute_eod_pipeline_dry_run_skips_writes_and_processors(monkeypatch):
-    """Dry-run is a plan-only execution and never enters write-capable stages."""
+def test_execute_eod_pipeline_dry_run_persists_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Safety invariant: a dry-run pipeline leaves the storage roots untouched.
 
-    def fake_run_daily_ingestion(*, trading_date, markets, dry_run, parallel, ticker_config, filters, explicit_tickers, skip_existing):
-        assert trading_date == date(2024, 1, 2)
-        assert markets == ["us_equity", "cn_ashare"]
-        assert dry_run is True
-        return {"us_equity": _WRITTEN, "cn_ashare": _FAILED}
+    The roots are redirected (not mocked), so any stage that wrote, or any helper
+    that created its directory, would land under ``tmp_path`` and fail the tree
+    assertion below. Nothing about the stages is stubbed: the only evidence is
+    the filesystem plus each stage's recorded reason.
+    """
+    lake = _redirect_pipeline_storage_roots(monkeypatch, tmp_path)
 
-    monkeypatch.setattr("equity_lake.pipeline.run_daily_ingestion", fake_run_daily_ingestion)
-    monkeypatch.setattr(
-        "equity_lake.pipeline.run_feature_job",
-        lambda **_: (_ for _ in ()).throw(AssertionError("features called")),
-    )
-    monkeypatch.setattr(
-        "equity_lake.pipeline.run_prediction_job",
-        lambda **_: (_ for _ in ()).throw(AssertionError("ML called")),
-    )
-    monkeypatch.setattr(
-        "equity_lake.pipeline.backfill_date_range",
-        lambda **_: (_ for _ in ()).throw(AssertionError("backfill called")),
-    )
+    # Control: the redirect reaches the path resolution the writers use. Without
+    # this, `tmp_path` would be empty merely because nothing was redirected.
+    from equity_lake.storage.delta import delta_table_path
+
+    assert delta_table_path("01_bronze/market_data/us_equity").is_relative_to(lake)
 
     results = execute_eod_pipeline(
         trading_date=date(2024, 1, 2),
         markets=["us_equity", "cn_ashare"],
         tickers=["AAPL"],
         dry_run=True,
-        skip_features=True,
-        skip_ml=True,
     )
 
-    assert results["ingestion"] == {
-        "success": True,
-        "skipped": True,
-        "reason": "dry_run",
-        "markets": {},
-        "scheduled": ["us_equity", "cn_ashare"],
-        "not_scheduled": [],
-    }
-    assert results["features"] == {"success": True, "skipped": True, "reason": "dry_run"}
-    assert results["ml"] == {"success": True, "skipped": True, "reason": "dry_run"}
+    assert list(tmp_path.rglob("*")) == []
+    for stage in ("ingestion", "features", "ml"):
+        assert results[stage]["skipped"] is True, stage
+        assert results[stage]["reason"] == "dry_run", stage
+    # A dry run reports the plan, not market outcomes: no market ran.
+    assert results["ingestion"]["markets"] == {}
+    assert results["ingestion"]["scheduled"] == ["us_equity", "cn_ashare"]
 
 
 def test_missing_history_requires_explicit_authorization(monkeypatch):
@@ -123,7 +140,7 @@ def test_authorized_history_recovery_is_scoped_and_forwards_dry_run(monkeypatch)
 
     monkeypatch.setattr("equity_lake.pipeline.backfill_date_range", record_backfill)
 
-    results = execute_eod_pipeline(
+    execute_eod_pipeline(
         trading_date=date(2024, 1, 2),
         markets=["us_equity"],
         tickers=["AAPL"],
@@ -133,27 +150,30 @@ def test_authorized_history_recovery_is_scoped_and_forwards_dry_run(monkeypatch)
         allow_history_backfill=True,
     )
 
-    assert results["features"]["success"] is True
-    assert results["features"]["history_backfilled_dates"] == 1
-    # W03/F25: the structured recovery payload reports the frozen scope and counts.
-    assert results["features"]["recovery"]["authorized"] is True
-    assert results["features"]["recovery"]["succeeded"] == 1
-    assert results["features"]["recovery"]["instruments"] == ["AAPL"]
-    assert backfill_calls == [
-        {
-            "start_date": date(2023, 9, 4),
-            "end_date": date(2024, 1, 2),
-            "markets": ["us_equity"],
-            "ticker_config": backfill_calls[0]["ticker_config"],
-            "dry_run": False,
-            "explicit_tickers": ["AAPL"],
-            "authorized": True,
-        }
-    ]
+    # Only the fields a wrong recovery would change. Everything else the callee
+    # accepts (its own signature, the config object identity) is not this
+    # pipeline's contract and would only pin the callee's keyword list.
+    assert len(backfill_calls) == 1
+    recovery = backfill_calls[0]
+    assert recovery["start_date"] == date(2023, 9, 4)  # trading_date - 120 days
+    assert recovery["end_date"] == date(2024, 1, 2)
+    assert recovery["markets"] == ["us_equity"]
+    assert recovery["explicit_tickers"] == ["AAPL"]
+    assert recovery["dry_run"] is False
+    assert recovery["authorized"] is True
 
 
-def test_backfill_feature_history_scopes_tickers_only_callers(monkeypatch):
-    """A tickers-only caller must not trigger an unscoped all-ticker backfill."""
+def test_authorized_recovery_backfills_only_the_requested_tickers(monkeypatch):
+    """A tickers-only caller must not trigger an unscoped all-ticker backfill.
+
+    Re-expressed through the public entry point: the observable effect is that the
+    120-day recovery re-ingests exactly the resolved ticker scope (previously
+    ``explicit_tickers=None`` → the provider's whole configured universe).
+
+    ``backfill_date_range`` is stubbed because it is the vendor fan-out boundary
+    (120 days × N markets of provider calls); the scope it receives is the claim.
+    """
+    import polars as pl
 
     backfill_calls = []
 
@@ -162,23 +182,32 @@ def test_backfill_feature_history_scopes_tickers_only_callers(monkeypatch):
         return _backfill_result(3)
 
     monkeypatch.setattr("equity_lake.pipeline.backfill_date_range", record_backfill)
+    feature_calls = {"n": 0}
 
-    # Tickers-only caller: previously forwarded explicit_tickers=None → unscoped 120-day all-ticker backfill.
-    written = _backfill_feature_history(date(2024, 1, 2), ["MSFT", "NVDA"], ["us_equity"], TickerConfig())
-    assert written.total_dates == 3
+    def run_feature_job(**kwargs):
+        feature_calls["n"] += 1
+        if feature_calls["n"] == 1:
+            raise NoFeatureHistoryError("No features generated")
+        kwargs["diagnostics"].update({"requested": ["MSFT", "NVDA"], "produced": ["MSFT", "NVDA"], "missing": {}, "phase1_skipped": {}})
+        return pl.DataFrame({"ticker": ["MSFT", "NVDA"]})
+
+    monkeypatch.setattr("equity_lake.pipeline.run_feature_job", run_feature_job)
+
+    results = execute_eod_pipeline(
+        trading_date=date(2024, 1, 2),
+        markets=["us_equity"],
+        tickers=["MSFT", "NVDA"],
+        skip_ingestion=True,
+        skip_ml=True,
+        allow_history_backfill=True,
+    )
+
+    assert results["features"]["success"] is True
+    assert results["features"]["history_backfilled_dates"] == 3
+    assert len(backfill_calls) == 1
     assert backfill_calls[0]["explicit_tickers"] == ["MSFT", "NVDA"]
+    assert backfill_calls[0]["markets"] == ["us_equity"]
     assert backfill_calls[0]["authorized"] is True
-
-    # Explicit tickers still take precedence when provided.
-    _backfill_feature_history(date(2024, 1, 2), ["MSFT"], ["us_equity"], TickerConfig(), explicit_tickers=["TSLA"])
-    assert backfill_calls[1]["explicit_tickers"] == ["TSLA"]
-
-    # An empty list is forwarded as [] (no fall-back to tickers) at this seam.
-    # Downstream, run_daily_ingestion keeps it a list, but the router's
-    # ``not explicit_tickers`` fallback treats it like an unscoped request, so []
-    # must not be relied on as a scoping mechanism by callers.
-    _backfill_feature_history(date(2024, 1, 2), ["MSFT"], ["us_equity"], TickerConfig(), explicit_tickers=[])
-    assert backfill_calls[2]["explicit_tickers"] == []
 
 
 def test_authorized_history_recovery_scopes_backfill_to_price_markets(monkeypatch):
@@ -384,70 +413,6 @@ def test_sec_processing_success_enables_sec_enrichment(monkeypatch):
     assert feature_kwargs["include_enriched_sentiment"] is False  # No unstructured market ingested.
 
 
-def test_execute_eod_pipeline_feature_stage(monkeypatch):
-    """Feature stage should record row count on success."""
-
-    def fake_run_feature_pipeline(*, tickers, output_start_date, output_end_date, compute_target, **kwargs):
-        import polars as pl
-
-        return pl.DataFrame(
-            {
-                "ticker": ["AAPL", "MSFT"],
-                "date": ["2024-01-02", "2024-01-02"],
-                "rsi_14": [50.0, 60.0],
-            }
-        )
-
-    monkeypatch.setattr(
-        "equity_lake.pipeline.run_feature_job",
-        fake_run_feature_pipeline,
-    )
-
-    results = execute_eod_pipeline(
-        trading_date=date(2024, 1, 2),
-        markets=["us_equity"],
-        tickers=["AAPL", "MSFT"],
-        skip_ingestion=True,
-        skip_ml=True,
-    )
-
-    assert results["features"]["success"] is True
-    assert results["features"]["rows"] == 2
-
-
-def test_execute_eod_pipeline_ml_stage(monkeypatch):
-    """ML stage should record per-ticker inference results."""
-
-    def fake_run_prediction_job(*, trading_date, tickers, **_kwargs):
-        return True, {
-            "AAPL": {
-                "success": True,
-                "prediction": {
-                    "ticker": "AAPL",
-                    "date": date(2024, 1, 2),
-                    "prediction": 1,
-                    "probability": 0.73,
-                },
-            },
-        }
-
-    monkeypatch.setattr(
-        "equity_lake.pipeline.run_prediction_job",
-        fake_run_prediction_job,
-    )
-
-    results = execute_eod_pipeline(
-        trading_date=date(2024, 1, 2),
-        markets=["us_equity"],
-        tickers=["AAPL"],
-        skip_ingestion=True,
-        skip_features=True,
-    )
-
-    assert results["ml"]["success"] is True
-    assert results["ml"]["results"]["AAPL"]["success"] is True
-
-
 def test_execute_eod_pipeline_feature_failure_skips_ml(monkeypatch):
     """ML stage should be skipped when features fail."""
 
@@ -513,18 +478,23 @@ def test_resolve_trading_date_rolls_sunday_to_friday() -> None:
 
 
 def test_resolve_trading_date_counts_trading_days() -> None:
-    """Relative dates should skip weekends when days_back > 1."""
-    prev_fri, mon, *_ = _find_clean_week()
-    from datetime import timedelta
+    """Relative dates should skip non-session days when days_back > 1.
 
+    The window is hard-coded (it is the week ``_find_clean_week`` resolves to:
+    Fri 2025-01-10 .. Fri 2025-01-17) instead of being recomputed with
+    ``resolve_trading_date``'s own ``while not is_trading_day: d -= 1`` walk, which
+    could never disagree with the implementation.
+    """
     from equity_lake.core.calendar import is_trading_day
 
-    d = prev_fri - timedelta(days=1)
-    while not is_trading_day("us_equity", d):
-        d -= timedelta(days=1)
-    expected = d
-    resolved = resolve_trading_date(None, days_back=2, today=mon)
-    assert resolved == expected
+    # Two trading days before Monday 2025-01-13 are Fri 2025-01-10 and Wed
+    # 2025-01-08: Thu 2025-01-09 was not an NYSE session.
+    assert is_trading_day("us_equity", date(2025, 1, 8)) is True
+    assert is_trading_day("us_equity", date(2025, 1, 9)) is False
+    assert is_trading_day("us_equity", date(2025, 1, 10)) is True
+
+    assert resolve_trading_date(None, days_back=2, today=date(2025, 1, 13)) == date(2025, 1, 8)
+    assert resolve_trading_date(None, days_back=1, today=date(2025, 1, 13)) == date(2025, 1, 10)
 
 
 def test_resolve_trading_date_relative_weekday() -> None:
@@ -1083,27 +1053,6 @@ class TestPipelineSessionScheduling:
         assert results["ingestion"]["required_failures"] == ["us_equity"]
         assert results["ingestion"]["success"] is False
         assert results["features"]["reason"] == "required price source failed"
-
-    def test_hk_sg_union_session_plans_the_open_instrument(self, monkeypatch) -> None:
-        """A Singapore-only holiday does not drop an open HK instrument (union semantics)."""
-        import polars as pl
-
-        monkeypatch.setattr("equity_lake.pipeline.run_daily_ingestion", lambda **_: {"hk_sg_equity": _WRITTEN})
-        seen: dict[str, list[str]] = {}
-
-        def fake_run_feature_job(**kwargs):
-            seen["tickers"] = kwargs["tickers"]
-            return pl.DataFrame({"ticker": ["0700.HK"]})
-
-        monkeypatch.setattr("equity_lake.pipeline.run_feature_job", fake_run_feature_job)
-        monkeypatch.setattr("equity_lake.pipeline.run_prediction_job", lambda **_: (True, {}))
-
-        results = execute_eod_pipeline(trading_date=date(2024, 8, 9), markets=["hk_sg_equity"], tickers=["0700.HK"])
-
-        assert results["scope"]["not_scheduled"] == []
-        assert results["ingestion"]["not_scheduled"] == []
-        assert seen["tickers"] == ["0700.HK"]
-        assert results["features"]["success"] is True
 
     def test_explicit_closed_market_is_never_substituted_with_an_earlier_session(self, monkeypatch) -> None:
         """An explicit closed date is not_scheduled; no earlier-session fetch happens."""

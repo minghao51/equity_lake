@@ -14,6 +14,7 @@ from equity_lake.core.config import TickerConfig
 from equity_lake.core.config_models import MarketConfig, TickerMetadata
 from equity_lake.sources import JPXEquityFetcher, KRXEquityFetcher
 from equity_lake.sources.hk_sg import HKSGEquityFetcher
+from equity_lake.sources.jpx import _FALLBACK_TICKERS
 from equity_lake.sources.us import USEquityFetcher
 
 
@@ -28,7 +29,8 @@ def _ticker_config(market: str, exchange: str, symbols: list[str]) -> TickerConf
     )
 
 
-def test_yfinance_fetch_paths_attach_venue_identity_and_keep_hk_sg_collision(monkeypatch):
+def test_yfinance_fetch_paths_attach_venue_identity(monkeypatch):
+    """One vendor frame per market attaches the right canonical identity and provenance."""
     date_index = pd.DatetimeIndex(["2024-01-02"], name="Date")
     provider_frame = pd.DataFrame(
         {"Open": [10.0], "High": [11.0], "Low": [9.0], "Close": [10.5], "Volume": [100]},
@@ -44,49 +46,6 @@ def test_yfinance_fetch_paths_attach_venue_identity_and_keep_hk_sg_collision(mon
         result = fetcher.fetch(date(2024, 1, 2))
         assert result.select("market", "mic", "symbol").rows() == [expected]
         assert result["identity_provenance"].to_list() == ["current_ticker_config"]
-
-    dual_config = TickerConfig(
-        markets={
-            "hk": MarketConfig(currency="HKD", tickers=[TickerMetadata(symbol="DUP", name="HK", exchange="HKEX", sector="Tech")]),
-            "sg": MarketConfig(currency="SGD", tickers=[TickerMetadata(symbol="DUP", name="SG", exchange="SGX", sector="Tech")]),
-        }
-    )
-    dual_fetcher = HKSGEquityFetcher(hk_tickers=["DUP"], sg_tickers=["DUP"], ticker_config=dual_config)
-
-    def fetch_dual_venue(_tickers, _start, _end):
-        return [
-            pd.DataFrame(
-                {
-                    "ticker": ["DUP"],
-                    "date": [date(2024, 1, 2)],
-                    "open": [10.0],
-                    "high": [11.0],
-                    "low": [9.0],
-                    "close": [10.5],
-                    "volume": [100],
-                    "exchange": ["HKEX"],
-                }
-            ),
-            pd.DataFrame(
-                {
-                    "ticker": ["DUP"],
-                    "date": [date(2024, 1, 2)],
-                    "open": [20.0],
-                    "high": [21.0],
-                    "low": [19.0],
-                    "close": [20.5],
-                    "volume": [200],
-                    "exchange": ["SGX"],
-                }
-            ),
-        ]
-
-    monkeypatch.setattr(dual_fetcher, "_download_batch", fetch_dual_venue)
-    dual_result = dual_fetcher.fetch(date(2024, 1, 2))
-    assert dual_result.select("market", "mic", "symbol").unique().sort("mic").rows() == [
-        ("hk_sg_equity", "XHKG", "DUP"),
-        ("hk_sg_equity", "XSES", "DUP"),
-    ]
 
 
 def _yf_multi_ticker_frame(tickers: list[str]) -> pd.DataFrame:
@@ -150,12 +109,11 @@ class TestJPXEquityFetcher:
         assert len(chunks) == 0
 
     def test_get_fallback_list(self):
-        """Test that fallback ticker list contains major JPX stocks."""
-        from equity_lake.sources.jpx import _FALLBACK_TICKERS
+        """An empty JPX config falls back to the module's default universe."""
+        fetcher = JPXEquityFetcher(ticker_config=TickerConfig(markets={}))
 
-        assert "7203.T" in _FALLBACK_TICKERS
-        assert "6758.T" in _FALLBACK_TICKERS
-        assert len(_FALLBACK_TICKERS) == 10
+        assert fetcher.tickers == _FALLBACK_TICKERS
+        assert {"7203.T", "6758.T"}.issubset(fetcher.tickers)
 
     @patch("equity_lake.sources.base.yf.download")
     def test_fetch_with_batching(self, mock_download):
@@ -232,32 +190,9 @@ class TestJPXEquityFetcher:
 class TestKRXEquityFetcher:
     """Test suite for KRXEquityFetcher."""
 
-    def test_initialization_with_tickers(self):
-        """Test that fetcher initializes with provided tickers."""
-        tickers = ["005930", "000660"]
-        fetcher = KRXEquityFetcher(tickers=tickers)
-        assert fetcher.tickers == tickers
-
-    def test_initialization_with_default_retry_delay(self):
-        """Test that fetcher uses higher retry delay for KRX."""
-        fetcher = KRXEquityFetcher(tickers=["005930"])
-        assert fetcher.retry_delay == 2.0
-
-    def test_get_fallback_tickers(self):
-        """Test that fallback ticker list contains major KRX stocks."""
-        fetcher = KRXEquityFetcher(tickers=[])
-        fallback = fetcher._get_fallback_list()
-
-        assert "005930" in fallback
-        assert "000660" in fallback
-        assert len(fallback) == 10
-
     def test_fallback_tickers_when_config_empty(self):
         """Test that fallback tickers are used when config returns empty."""
-        ticker_config = MagicMock()
-        ticker_config.get_tickers_for_market.return_value = []
-
-        fetcher = KRXEquityFetcher(ticker_config=ticker_config)
+        fetcher = KRXEquityFetcher(ticker_config=TickerConfig(markets={}))
         assert fetcher.tickers == [
             "005930",
             "000660",
@@ -272,16 +207,23 @@ class TestKRXEquityFetcher:
         ]
 
     def test_apply_filters_by_tags(self):
-        """Test applying ticker filters by tags."""
-        ticker_config = MagicMock()
-        ticker_config.get_tickers_by_tags.return_value = ["005930", "000660"]
-
-        KRXEquityFetcher(
-            tickers=None,
-            ticker_config=ticker_config,
-            filters={"tags": ["tech"]},
+        """The public ``filters={"tags": ...}`` path narrows the universe to the tagged codes."""
+        ticker_config = TickerConfig(
+            markets={
+                "krx": MarketConfig(
+                    currency="KRW",
+                    tickers=[
+                        TickerMetadata(symbol="005930", name="Samsung", exchange="KRX", sector="Tech", tags=["tech"]),
+                        TickerMetadata(symbol="000660", name="SK Hynix", exchange="KRX", sector="Tech", tags=["tech"]),
+                        TickerMetadata(symbol="035420", name="Naver", exchange="KRX", sector="Platform", tags=["platform"]),
+                    ],
+                )
+            }
         )
-        ticker_config.get_tickers_by_tags.assert_called_once()
+
+        fetcher = KRXEquityFetcher(ticker_config=ticker_config, filters={"tags": ["tech"]})
+
+        assert fetcher.tickers == ["005930", "000660"]
 
     def test_fetch_uses_finance_data_reader_data_reader_api(self):
         """Test KRX fetch uses the installed FinanceDataReader API surface."""

@@ -1,6 +1,7 @@
 """Fail-closed Bronze/Silver state handling using synthetic local tables only."""
 
 import errno
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -10,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
+from deltalake import DeltaTable
 
+import equity_lake.storage.delta as delta_storage
 from equity_lake.core.config_models import MarketConfig, TickerMetadata
 from equity_lake.ingestion import bronze_silver, replay
 from equity_lake.ingestion.replay import ReplayBatchResult, ReplayScope
@@ -75,7 +78,7 @@ def test_bronze_read_binds_path_and_date_parameters(monkeypatch: pytest.MonkeyPa
 
 def _run(
     silver_path: Path,
-    processor: MagicMock,
+    processor: Callable[[Any, Any], Any],
     diagnostics: dict[str, object],
 ) -> bool:
     scope = ReplayScope(
@@ -91,24 +94,21 @@ def _run(
             return ReplayBatchResult(rows=result.to_dicts(), actual_cost=Decimal("0.01"))
         return cast(ReplayBatchResult, result)
 
-    return cast(
-        bool,
-        bronze_silver.process_unstructured_to_silver(
-            _TRADING_DATE,
-            scope=scope,
-            source_type_filter="rss",
-            exclude_source_types=None,
-            process_batch=process_batch,
-            estimate_batch_cost=lambda batch: Decimal("0.10") * len(batch),
-            paid_processing_authorized=True,
-            approved_estimate=Decimal("1.00"),
-            actual_spend_cap=Decimal("2.00"),
-            checkpoint_path=silver_path.parent / f"{silver_path.name}.checkpoint.json",
-            silver_path=silver_path,
-            silver_table_name="02_silver/processed_articles",
-            silver_key_columns=["article_id", "ticker"],
-            diagnostics=diagnostics,
-        ),
+    return bronze_silver.process_unstructured_to_silver(
+        _TRADING_DATE,
+        scope=scope,
+        source_type_filter="rss",
+        exclude_source_types=None,
+        process_batch=process_batch,
+        estimate_batch_cost=lambda batch: Decimal("0.10") * len(batch),
+        paid_processing_authorized=True,
+        approved_estimate=Decimal("1.00"),
+        actual_spend_cap=Decimal("2.00"),
+        checkpoint_path=silver_path.parent / f"{silver_path.name}.checkpoint.json",
+        silver_path=silver_path,
+        silver_table_name="02_silver/processed_articles",
+        silver_key_columns=["article_id", "ticker"],
+        diagnostics=diagnostics,
     )
 
 
@@ -231,55 +231,69 @@ def test_corrupt_bronze_fails_closed_before_processor(monkeypatch: pytest.Monkey
     process_fn.assert_not_called()
 
 
-def test_absent_silver_is_empty_history_and_allows_mocked_processing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_absent_silver_is_empty_history_and_the_real_write_lands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The production silver write against an absent table: rows land, and a rerun is free.
+
+    The silver read and the silver write now run for real on ``tmp_path``; the old
+    version of this test stubbed both, so a broken write path stayed invisible.
+    """
     bronze_path = tmp_path / "bronze"
     _write_bronze(bronze_path)
-    silver_path = tmp_path / "absent-silver"
+    lake = tmp_path / "lake"
+    silver_path = lake / "02_silver" / "processed_articles"
     monkeypatch.setattr(bronze_silver, "BRONZE_RAW_ARTICLES_DIR", bronze_path)
     monkeypatch.setattr(bronze_silver, "ensure_delta_extension", lambda _: None)
-    process_fn = MagicMock(return_value=_silver_frame())
+    monkeypatch.setattr(delta_storage, "LAKE_DIR", lake)
+    paid_batches: list[tuple[str, ...]] = []
+
+    def process_fn(batch: Any, _budget: Any) -> pl.DataFrame:
+        paid_batches.append(tuple(item.item_id for item in batch))
+        return _silver_frame()
+
     diagnostics: dict[str, object] = {}
-    durable_ids: set[str] = set()
+    assert _run(silver_path, process_fn, diagnostics) is True
 
-    def write_silver(frame: pl.DataFrame, _table: str, _keys: list[str]) -> bool:
-        durable_ids.update(frame["article_id"].to_list())
-        return True
-
-    monkeypatch.setattr(bronze_silver, "_get_processed_ids", lambda *_: set(durable_ids))
-    monkeypatch.setattr(bronze_silver, "_write_silver_generic", write_silver)
-    result = _run(silver_path, process_fn, diagnostics)
-
-    assert result is True
     assert diagnostics["mode"] == "processed"
     assert diagnostics["rows"] == 1
-    assert durable_ids == {"article-1"}
-    process_fn.assert_called_once()
+    written = DeltaTable(str(silver_path)).to_pyarrow_table().to_pydict()
+    assert written["article_id"] == ["article-1"]
+    assert written["ticker"] == ["AAPL"]
+
+    rerun: dict[str, object] = {}
+    assert _run(silver_path, process_fn, rerun) is True
+
+    assert rerun["mode"] == "already_processed"
+    assert paid_batches == [("article-1",)]  # the rerun buys no paid work
+    assert DeltaTable(str(silver_path)).to_pyarrow_table().num_rows == 1
 
 
-def test_empty_silver_directory_is_empty_history_and_allows_mocked_processing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_empty_silver_directory_is_refused_as_a_write_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An existing non-Delta directory is unrecognized state, not absence: nothing lands.
+
+    Storage refuses to write over a path it cannot open as a Delta table (fail
+    closed) while still reporting no processed ids, and the failure is reported as
+    ``write_failed`` rather than as success — the previous stub hid both halves.
+    """
     bronze_path = tmp_path / "bronze"
     _write_bronze(bronze_path)
-    silver_path = tmp_path / "empty-silver"
-    silver_path.mkdir()
+    lake = tmp_path / "lake"
+    silver_path = lake / "02_silver" / "processed_articles"
+    silver_path.mkdir(parents=True)
     monkeypatch.setattr(bronze_silver, "BRONZE_RAW_ARTICLES_DIR", bronze_path)
     monkeypatch.setattr(bronze_silver, "ensure_delta_extension", lambda _: None)
-    process_fn = MagicMock(return_value=_silver_frame())
+    monkeypatch.setattr(delta_storage, "LAKE_DIR", lake)
+    paid_batches: list[tuple[str, ...]] = []
+
+    def process_fn(batch: Any, _budget: Any) -> pl.DataFrame:
+        paid_batches.append(tuple(item.item_id for item in batch))
+        return _silver_frame()
+
     diagnostics: dict[str, object] = {}
-    durable_ids: set[str] = set()
+    assert _run(silver_path, process_fn, diagnostics) is False
 
-    def write_silver(frame: pl.DataFrame, _table: str, _keys: list[str]) -> bool:
-        durable_ids.update(frame["article_id"].to_list())
-        return True
-
-    monkeypatch.setattr(bronze_silver, "_get_processed_ids", lambda *_: set(durable_ids))
-    monkeypatch.setattr(bronze_silver, "_write_silver_generic", write_silver)
-    result = _run(silver_path, process_fn, diagnostics)
-
-    assert result is True
-    assert diagnostics["mode"] == "processed"
-    assert diagnostics["rows"] == 1
-    assert durable_ids == {"article-1"}
-    process_fn.assert_called_once()
+    assert diagnostics["mode"] == "write_failed"
+    assert paid_batches == [("article-1",)]
+    assert not list(silver_path.rglob("*.parquet"))  # no partial silver table
 
 
 def test_dangling_silver_symlink_fails_closed_before_processor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -422,17 +436,28 @@ def test_processing_error_stays_distinct_from_read_failures(monkeypatch: pytest.
 
 
 def test_write_error_stays_distinct_from_read_failures(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A refused silver write is reported as ``write_failed``, never as a read failure.
+
+    The refusal is real: the silver table path is occupied by a regular file, so
+    storage refuses to open or create a table there. The read half is healthy
+    (absent silver table), which is exactly what makes the two modes distinguishable.
+    """
     bronze_path = tmp_path / "bronze"
     _write_bronze(bronze_path)
+    lake = tmp_path / "lake"
+    blocked = lake / "02_silver" / "processed_articles"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_text("not a table", encoding="utf-8")
     monkeypatch.setattr(bronze_silver, "BRONZE_RAW_ARTICLES_DIR", bronze_path)
     monkeypatch.setattr(bronze_silver, "ensure_delta_extension", lambda _: None)
+    monkeypatch.setattr(delta_storage, "LAKE_DIR", lake)
     process_fn = MagicMock(return_value=_silver_frame())
     diagnostics: dict[str, object] = {}
 
-    with patch.object(bronze_silver, "_write_silver_generic", return_value=False):
-        assert _run(tmp_path / "absent-silver", process_fn, diagnostics) is False
+    assert _run(tmp_path / "absent-silver", process_fn, diagnostics) is False
 
     assert diagnostics["mode"] == "write_failed"
+    assert blocked.is_file()
     process_fn.assert_called_once()
 
 

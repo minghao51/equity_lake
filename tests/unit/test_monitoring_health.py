@@ -10,8 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import duckdb
 import polars as pl
+import pytest
+from deltalake import write_deltalake
 
 from equity_lake.monitoring.health import DEFAULT_TABLE_MAX_AGE_DAYS, PipelineMonitor, _date_scalar
+from equity_lake.storage.lake_reader import duckdb_scan_for
 
 # Path constants patched where the registry resolves them: price-market dirs are
 # looked up on the core.paths module at call time (ADR-0010); the unstructured/
@@ -38,7 +41,7 @@ def _write_parquet_partition(base_dir: Path, partition_date: date, rows: list[di
     df.write_parquet(part_dir / "part.parquet")
 
 
-def _patch_market_clock(reference_date: date):
+def _patch_market_clock(reference_date: date) -> tuple[Any, Any]:
     """Patch market_now -> reference_date and is_trading_day -> True for determinism."""
     return (
         patch(f"{HEALTH_PATHS}.market_now", return_value=reference_date),
@@ -114,18 +117,25 @@ class TestPipelineMonitorInit:
         assert m.null_threshold_pct == 10.0
         assert m.verbose is True
 
-    def test_alerter_injection(self) -> None:
-        fake = _FakeAlerter()
-        m = PipelineMonitor(alerter=fake)
-        assert m.alerter is fake
+    def test_bootstraps_delta_extension_on_connection(self, tmp_path: Path) -> None:
+        """The monitor's own connection must be able to read a Delta table.
 
-    def test_bootstraps_delta_extension_on_connection(self) -> None:
-        """The monitor's own connection must INSTALL/LOAD delta before delta_scan queries."""
-        fake_conn = MagicMock(spec=duckdb.DuckDBPyConnection)
-        with patch("equity_lake.monitoring.health.duckdb.connect", return_value=fake_conn):
-            PipelineMonitor()
-        executed = [call.args[0] for call in fake_conn.execute.call_args_list if call.args]
-        assert "INSTALL delta; LOAD delta;" in executed
+        The contract is behavioural: a ``delta_scan`` issued on ``monitor.conn``
+        returns the table's rows instead of raising ``CatalogException``. The
+        literal ``INSTALL delta; LOAD delta;`` string is a DuckDB implementation
+        detail and pinned nothing. Autoload is disabled here because DuckDB would
+        otherwise fetch the extension on first use, letting a missing bootstrap
+        pass undetected.
+        """
+        table = tmp_path / "gold_features"
+        write_deltalake(str(table), pl.DataFrame({"close": [101.5, 102.25]}).to_arrow())
+
+        with PipelineMonitor() as m:
+            m.conn.execute("SET autoinstall_known_extensions=false")
+            m.conn.execute("SET autoload_known_extensions=false")
+            scanned = m.conn.execute(f"SELECT count(*), sum(close) FROM {duckdb_scan_for(table)}").fetchone()
+
+        assert scanned == (2, 203.75)
 
     def test_close_and_context_manager(self) -> None:
         fake_conn = MagicMock(spec=duckdb.DuckDBPyConnection)
@@ -159,13 +169,13 @@ class TestAlertDedupe:
 
 
 class TestCheckFeatureStore:
-    def test_missing_dir_is_unhealthy(self, tmp_path) -> None:
+    def test_missing_dir_is_unhealthy(self, tmp_path: Path) -> None:
         with patch(f"{HEALTH_PATHS}.GOLD_FEATURES_DIR", tmp_path / "absent"):
             m = PipelineMonitor()
             assert m.check_feature_store() is False
         assert any("Feature store does not exist" in a for a in m.alerts)
 
-    def test_no_recent_features_is_unhealthy(self, tmp_path) -> None:
+    def test_no_recent_features_is_unhealthy(self, tmp_path: Path) -> None:
         # Parquet exists but outside the 7-day CURRENT_DATE window -> filtered out -> 0 rows.
         old_date = date(2020, 1, 1)
         _write_parquet_partition(tmp_path, old_date, [{"ticker": "AAPL"}])
@@ -174,7 +184,7 @@ class TestCheckFeatureStore:
             assert m.check_feature_store() is False
         assert any("No features in last 7 days" in a for a in m.alerts)
 
-    def test_fresh_features_are_healthy(self, tmp_path) -> None:
+    def test_fresh_features_are_healthy(self, tmp_path: Path) -> None:
         recent = date.today()
         _write_parquet_partition(tmp_path, recent, [{"ticker": "AAPL"}, {"ticker": "MSFT"}])
         now_patch, _ = _patch_market_clock(recent)
@@ -183,7 +193,7 @@ class TestCheckFeatureStore:
             assert m.check_feature_store() is True
         assert "feature_store" in m.metrics
 
-    def test_stale_features_are_unhealthy(self, tmp_path) -> None:
+    def test_stale_features_are_unhealthy(self, tmp_path: Path) -> None:
         recent = date.today()
         # Within the 7-day CURRENT_DATE window but 5 days older than the patched clock.
         _write_parquet_partition(tmp_path, recent, [{"ticker": "AAPL"}])
@@ -193,7 +203,7 @@ class TestCheckFeatureStore:
             assert m.check_feature_store() is False
         assert any("Features are stale" in a for a in m.alerts)
 
-    def test_corrupt_feature_store_fails_the_check(self, tmp_path) -> None:
+    def test_corrupt_feature_store_fails_the_check(self, tmp_path: Path) -> None:
         # A corrupt (unreadable) feature directory must read as FAILED with an
         # alert — never as a healthy pass.
         part_dir = tmp_path / f"date={date.today().isoformat()}"
@@ -210,7 +220,7 @@ class TestCheckFeatureStore:
 # =============================================================================
 
 
-def _ohlcv_row(ticker: str = "AAPL", close: float | None = 150.0) -> dict:
+def _ohlcv_row(ticker: str = "AAPL", close: float | None = 150.0) -> dict[str, Any]:
     return {
         "ticker": ticker,
         "open": 149.0,
@@ -231,7 +241,7 @@ class TestCheckDataFreshness:
         "volume": pl.Float64,
     }
 
-    def _patch_dirs(self, tmp_path):
+    def _patch_dirs(self, tmp_path: Path) -> list[Any]:
         return [
             patch(f"{CORE_PATHS}.US_EQUITY_DIR", tmp_path / "us"),
             patch(f"{CORE_PATHS}.CN_ASHARE_DIR", tmp_path / "cn"),
@@ -240,7 +250,7 @@ class TestCheckDataFreshness:
             patch(f"{CORE_PATHS}.KRX_EQUITY_DIR", tmp_path / "krx"),
         ]
 
-    def test_fresh_data_is_healthy(self, tmp_path) -> None:
+    def test_fresh_data_is_healthy(self, tmp_path: Path) -> None:
         ref = date(2024, 1, 10)
         for sub in ("us", "cn", "hk_sg", "jpx", "krx"):
             _write_parquet_partition(tmp_path / sub, date(2024, 1, 9), [_ohlcv_row()], schema=self._OHLCV_SCHEMA)
@@ -256,7 +266,7 @@ class TestCheckDataFreshness:
             for p in patches:
                 p.stop()
 
-    def test_stale_data_is_unhealthy(self, tmp_path) -> None:
+    def test_stale_data_is_unhealthy(self, tmp_path: Path) -> None:
         ref = date(2024, 1, 10)
         for sub in ("us", "cn", "hk_sg", "jpx", "krx"):
             _write_parquet_partition(tmp_path / sub, date(2024, 1, 1), [_ohlcv_row()], schema=self._OHLCV_SCHEMA)
@@ -272,7 +282,7 @@ class TestCheckDataFreshness:
             for p in patches:
                 p.stop()
 
-    def test_per_market_max_age_overrides(self, tmp_path) -> None:
+    def test_per_market_max_age_overrides(self, tmp_path: Path) -> None:
         # KRX gets a 5-day expectation via market_max_age_days; 3-day-old data
         # is stale for the default markets but fresh for KRX.
         ref = date(2024, 1, 10)
@@ -292,7 +302,7 @@ class TestCheckDataFreshness:
             for p in patches:
                 p.stop()
 
-    def test_missing_parquet_fails_gracefully(self, tmp_path) -> None:
+    def test_missing_parquet_fails_gracefully(self, tmp_path: Path) -> None:
         # Dirs patched but no parquet written -> duckdb glob fails -> except branch.
         patches = self._patch_dirs(tmp_path)
         for p in patches:
@@ -321,7 +331,7 @@ class TestCheckDataQuality:
         "volume": pl.Float64,
     }
 
-    def _patch_dirs(self, tmp_path):
+    def _patch_dirs(self, tmp_path: Path) -> list[Any]:
         return [
             patch(f"{CORE_PATHS}.US_EQUITY_DIR", tmp_path / "us"),
             patch(f"{CORE_PATHS}.CN_ASHARE_DIR", tmp_path / "cn"),
@@ -330,7 +340,7 @@ class TestCheckDataQuality:
             patch(f"{CORE_PATHS}.KRX_EQUITY_DIR", tmp_path / "krx"),
         ]
 
-    def test_clean_data_is_healthy(self, tmp_path) -> None:
+    def test_clean_data_is_healthy(self, tmp_path: Path) -> None:
         recent = date.today()
         for sub in ("us", "cn", "hk_sg", "jpx", "krx"):
             _write_parquet_partition(tmp_path / sub, recent, [_ohlcv_row(), _ohlcv_row("MSFT")], schema=self._OHLCV_SCHEMA)
@@ -345,7 +355,7 @@ class TestCheckDataQuality:
             for p in patchers:
                 p.stop()
 
-    def test_high_nulls_are_flagged(self, tmp_path) -> None:
+    def test_high_nulls_are_flagged(self, tmp_path: Path) -> None:
         recent = date.today()
         # 6 of 10 rows have null close -> 60% >> 5% threshold.
         rows = [_ohlcv_row(f"T{i}") for i in range(4)] + [_ohlcv_row(f"T{i}", close=None) for i in range(6)]
@@ -370,14 +380,14 @@ class TestCheckDataQuality:
 
 
 class TestCheckUnstructuredFreshness:
-    def _patch_dirs(self, tmp_path):
+    def _patch_dirs(self, tmp_path: Path) -> list[Any]:
         return [
             patch(f"{HEALTH_PATHS}.BRONZE_RAW_ARTICLES_DIR", tmp_path / "bronze"),
             patch(f"{HEALTH_PATHS}.SILVER_PROCESSED_ARTICLES_DIR", tmp_path / "silver"),
             patch(f"{HEALTH_PATHS}.SILVER_SEC_EXTRACTIONS_DIR", tmp_path / "sec"),
         ]
 
-    def test_missing_dirs_are_treated_as_fresh(self, tmp_path) -> None:
+    def test_missing_dirs_are_treated_as_fresh(self, tmp_path: Path) -> None:
         # Missing dirs log debug + record "missing" status but do NOT flip all_fresh.
         patchers = list(self._patch_dirs(tmp_path))
         for p in patchers:
@@ -391,7 +401,7 @@ class TestCheckUnstructuredFreshness:
             for p in patchers:
                 p.stop()
 
-    def test_fresh_data_is_healthy(self, tmp_path) -> None:
+    def test_fresh_data_is_healthy(self, tmp_path: Path) -> None:
         ref = date(2024, 1, 10)
         for sub in ("bronze", "silver", "sec"):
             _write_parquet_partition(tmp_path / sub, date(2024, 1, 9), [{"url": "x"}])
@@ -406,7 +416,7 @@ class TestCheckUnstructuredFreshness:
             for p in patches:
                 p.stop()
 
-    def test_stale_data_is_unhealthy(self, tmp_path) -> None:
+    def test_stale_data_is_unhealthy(self, tmp_path: Path) -> None:
         ref = date(2024, 1, 10)
         for sub in ("bronze", "silver", "sec"):
             _write_parquet_partition(tmp_path / sub, date(2024, 1, 1), [{"url": "x"}])
@@ -425,7 +435,7 @@ class TestCheckUnstructuredFreshness:
             for p in patches:
                 p.stop()
 
-    def test_sec_extractions_use_quarterly_expectation(self, tmp_path) -> None:
+    def test_sec_extractions_use_quarterly_expectation(self, tmp_path: Path) -> None:
         # SEC filings are quarterly: 26-day-old extractions must stay fresh even
         # with max_age_days=2 (the per-table expectation is 95 days).
         ref = date(2024, 1, 10)
@@ -444,7 +454,7 @@ class TestCheckUnstructuredFreshness:
             for p in patches:
                 p.stop()
 
-    def test_corrupt_table_fails_the_check(self, tmp_path) -> None:
+    def test_corrupt_table_fails_the_check(self, tmp_path: Path) -> None:
         # Per-table read errors must fail the check and alert — not log at debug
         # and silently count as fresh.
         part_dir = tmp_path / "sec" / f"date={date.today().isoformat()}"
@@ -471,7 +481,7 @@ class TestCheckUnstructuredFreshness:
 
 
 class TestSaveReport:
-    def test_writes_json_round_trip(self, tmp_path) -> None:
+    def test_writes_json_round_trip(self, tmp_path: Path) -> None:
         m = PipelineMonitor()
         m.alerts = ["⚠️ something"]
         m.metrics = {"data_freshness": {"fresh_markets": ["us_equity"]}}
@@ -490,7 +500,7 @@ class TestSaveReport:
 
 
 class TestRunHealthCheck:
-    def test_dispatches_alerts_on_failure(self, tmp_path, capsys) -> None:
+    def test_dispatches_alerts_on_failure(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         # Force every check to fail by pointing all paths at a missing dir.
         fake = _FakeAlerter()
         patches = [
@@ -521,7 +531,7 @@ class TestRunHealthCheck:
         assert severity == "error"
         capsys.readouterr()  # drain printed output
 
-    def test_computation_is_print_free(self, tmp_path, capsys) -> None:
+    def test_computation_is_print_free(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         # run_health_check computes and dispatches only — the CLI renders.
         fake = _FakeAlerter()
         patches = [

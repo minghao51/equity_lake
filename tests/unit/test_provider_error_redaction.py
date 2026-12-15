@@ -1,95 +1,216 @@
-"""Finnhub fetch failures must not serialize provider exception messages."""
+"""Provider fetch failures must never serialize credentials into anything an operator reads.
+
+Security contract: a Finnhub/StockTwits API key, the vendor base URL, and the raw provider
+message must be absent from *everything the operator can look at* — the rendered structured
+log stream (through the production ``setup_structured_logging`` config, including the retry
+line that ``core.retry`` emits through the logger bound at import time), stdout/stderr, and
+the ``str()``/``repr()``/formatted traceback of any exception that escapes.
+
+Only boundaries are faked: the network (``httpx.MockTransport``), the vendor payload, config
+environment variables, and the source RPM knob (the production default is unthrottled, so the
+real ``sources.base.throttle`` limiter runs and returns immediately). ``equity_lake.*`` code —
+request building, ``raise_for_status``, the shared tenacity seam, redaction helpers — is never
+patched, so these tests exercise the paths that actually leak.
+"""
 
 import importlib
+import logging
+import re
+import traceback
+from collections.abc import Callable, Iterator
 from datetime import date
 from threading import Lock
 from types import ModuleType
 from typing import Any
-from unittest.mock import patch
 
 import httpx
 import pytest
+import structlog
+
+from equity_lake.core.logging import setup_structured_logging
+from equity_lake.core.rate_limit import reset_limiters
+from equity_lake.core.settings import get_settings
 
 fetch_items_parallel = importlib.import_module("equity_lake.ingestion.parallel").fetch_items_parallel
 analyst_source = importlib.import_module("equity_lake.sources.analyst_ratings")
 news_source = importlib.import_module("equity_lake.sources.news")
 sentiment_source = importlib.import_module("equity_lake.sources.sentiment")
+stocktwits_source = importlib.import_module("equity_lake.sources.stocktwits")
+transcript_source = importlib.import_module("equity_lake.sources.transcripts")
 AnalystRatingFetcher = analyst_source.AnalystRatingFetcher
+EarningsTranscriptFetcher = transcript_source.EarningsTranscriptFetcher
 FinnhubNewsFetcher = news_source.FinnhubNewsFetcher
 FinnhubSocialSentimentFetcher = sentiment_source.FinnhubSocialSentimentFetcher
+StockTwitsFetcher = stocktwits_source.StockTwitsFetcher
+
+_WIRE_LOGGERS = ("httpx", "httpcore", "urllib3", "requests")
+_RESPONSE_TYPE_WARNING = re.compile(r'"?response_type"?[=:]\s*"?dict')
+_RETRY_ATTEMPT = re.compile(r'"attempt":\s*(\d+)')
+_RETRY_EVENT = '"retrying"'
+
+
+@pytest.fixture
+def vendor_transport(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]]:
+    """Run the real ``httpx.Client`` against a ``MockTransport`` and record every request.
+
+    Only the network is faked: request building, parameter encoding, ``raise_for_status``
+    and ``response.json()`` all execute as in production, so the credential genuinely
+    travels inside the request URL.
+    """
+
+    def _install(responder: Callable[[httpx.Request], httpx.Response]) -> list[httpx.Request]:
+        requests: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return responder(request)
+
+        transport = httpx.MockTransport(_handler)
+        real_client_init = httpx.Client.__init__
+
+        def _init(self: httpx.Client, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = transport
+            kwargs["trust_env"] = False
+            real_client_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.Client, "__init__", _init)
+        return requests
+
+    return _install
+
+
+@pytest.fixture
+def rendered_operator_output(caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]) -> Iterator[Callable[[], str]]:
+    """Capture what an operator would actually read, rendered by the production config.
+
+    ``setup_structured_logging`` routes structlog through stdlib logging and pins the
+    ``httpx``/``httpcore`` wire loggers to WARNING. Both sinks are joined because the
+    assertion is "the token is nowhere the operator looks", not "it is in one handler".
+    """
+    saved_config = structlog.get_config()
+    saved_levels = {name: logging.getLogger(name).level for name in _WIRE_LOGGERS}
+    saved_root_level = logging.getLogger().level
+    caplog.set_level(logging.DEBUG)
+    setup_structured_logging(level="DEBUG", json_output=True)
+
+    def _render() -> str:
+        captured = capsys.readouterr()
+        return "\n".join((caplog.text, captured.out, captured.err))
+
+    try:
+        yield _render
+    finally:
+        structlog.configure(**saved_config)
+        for name, level in saved_levels.items():
+            logging.getLogger(name).setLevel(level)
+        logging.getLogger().setLevel(saved_root_level)
+
+
+@pytest.fixture
+def unthrottled_sources(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Let the *real* ``sources.base.throttle`` run with the production default (no wait).
+
+    The limiter is not mocked away: with no RPM configured it is consulted on every
+    attempt and returns immediately, which is exactly the shipped default. The two
+    RPM knobs are pinned rather than read back from the fetcher, so an ambient
+    ``EQUITY_SOURCES__*`` variable in a developer shell cannot make a fetch block.
+    """
+    sources = get_settings().sources
+    monkeypatch.setattr(sources, "default_rpm", None)
+    monkeypatch.setattr(sources, "rpm_overrides", {})
+    reset_limiters()
+    try:
+        yield
+    finally:
+        reset_limiters()
 
 
 @pytest.mark.parametrize(
-    ("source_module", "fetcher_type", "fetch_method"),
+    ("source_module", "fetcher_type", "expected_event"),
     [
-        (news_source, FinnhubNewsFetcher, "_fetch_news_for_ticker"),
-        (sentiment_source, FinnhubSocialSentimentFetcher, "_fetch_sentiment_for_ticker"),
+        (news_source, FinnhubNewsFetcher, "finnhub_news_request_failed"),
+        (sentiment_source, FinnhubSocialSentimentFetcher, "finnhub_sentiment_request_failed"),
     ],
 )
-def test_finnhub_request_error_logs_only_safe_diagnostics(
+def test_finnhub_request_error_renders_only_safe_diagnostics(
     source_module: ModuleType,
     fetcher_type: type[Any],
-    fetch_method: str,
-    monkeypatch: pytest.MonkeyPatch,
+    expected_event: str,
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
 ) -> None:
+    """A provider 503 must stay diagnosable (type + status) without the credential.
+
+    The vendor URL is the credential: ``token=<key>`` rides in the query string, so a
+    single ``error=str(exc)`` renders it for the operator. Drive the public ``fetch``
+    and read the *rendered* log, which a ``patch(<module>.logger)`` cannot see.
+    """
     secret = "synthetic-finnhub-token-unique"
 
-    def fail_request(*args: Any, **kwargs: Any) -> httpx.Response:
-        request = httpx.Request("GET", f"https://finnhub.example.test/endpoint?token={secret}")
-        return httpx.Response(503, request=request)
+    requests = vendor_transport(lambda request: httpx.Response(503, request=request))
 
-    monkeypatch.setattr(source_module.httpx, "get", fail_request)
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(source_module, "logger") as logger,
-    ):
-        fetcher = fetcher_type(api_key=secret, tickers=["AAPL"], retry_attempts=1, retry_delay=0)
-        result = getattr(fetcher, fetch_method)("AAPL", date(2024, 1, 2))
+    fetcher = fetcher_type(api_key=secret, tickers=["AAPL"], retry_attempts=1, retry_delay=0)
+    result = fetcher.fetch(date(2024, 1, 2))
 
-    assert result == []
-    logger.error.assert_called_once()
-    log_call = logger.error.call_args
-    assert log_call.kwargs["error_type"] == "TransientError"
-    assert log_call.kwargs["status_code"] == 503
-    assert secret not in repr(log_call)
+    assert result.is_empty()
+    assert len(requests) == 1, "one attempt fetcher: a 503 is retried only up to the attempt budget"
+    assert requests[0].url.params["token"] == secret
+    assert requests[0].url.params["symbol"] == "AAPL"
+
+    output = rendered_operator_output()
+    # Positive control: the safe diagnostic really rendered, with type and status only.
+    assert expected_event in output
+    assert '"error_type": "TransientError"' in output
+    assert '"status_code": 503' in output
+    assert '"ticker": "AAPL"' in output
+    # ...and nothing replayable followed it.
+    assert secret not in output
+    assert source_module.FINNHUB_BASE_URL not in output
+    assert "token=" not in output
+    assert "503 Service Unavailable" not in output
 
 
-def test_finnhub_json_error_is_redacted_through_parallel_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_finnhub_json_error_is_redacted_through_parallel_fetch(
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
+) -> None:
+    """A vendor body whose parse error echoes the credentialed URL must not reach the operator.
+
+    ``JsonErrorResponse.json`` raises a ``ValueError`` whose message embeds the request URL
+    (the shape a gateway that mirrors the request produces). The per-ticker handler owns
+    that error, so the parallel seam's own ``fetch_item_failed`` line — which renders
+    ``str(exc)`` — must never fire either.
+    """
     secret = "synthetic-finnhub-json-token-unique"
     endpoint = f"{news_source.FINNHUB_BASE_URL}/company-news"
-    request_urls: list[str] = []
 
     class JsonErrorResponse(httpx.Response):
         def json(self, **kwargs: Any) -> Any:
             raise ValueError(f"synthetic JSON parse failure at {self.request.url}")
 
-    def fail_request(url: str, **kwargs: Any) -> httpx.Response:
-        request = httpx.Request("GET", url, params=kwargs["params"])
-        request_urls.append(str(request.url))
-        return JsonErrorResponse(200, request=request)
+    requests = vendor_transport(lambda request: JsonErrorResponse(200, request=request))
 
-    monkeypatch.setattr(news_source.httpx, "get", fail_request)
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(news_source, "logger") as news_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-    ):
-        fetcher = FinnhubNewsFetcher(api_key=secret, tickers=["AAPL", "MSFT"], retry_attempts=1, retry_delay=0, max_workers=2)
-        result = fetcher.fetch(date(2024, 1, 2))
+    fetcher = FinnhubNewsFetcher(api_key=secret, tickers=["AAPL", "MSFT"], retry_attempts=1, retry_delay=0, max_workers=2)
+    result = fetcher.fetch(date(2024, 1, 2))
 
     assert result.is_empty()
-    assert len(request_urls) == 2
-    assert all(secret in request_url and endpoint in request_url for request_url in request_urls)
+    assert len(requests) == 2
+    assert all(str(request.url).startswith(endpoint) for request in requests)
+    assert all(request.url.params["token"] == secret for request in requests)
 
-    captured_logs = repr((news_logger.mock_calls, parallel_logger.mock_calls))
-    assert secret not in captured_logs
-    assert endpoint not in captured_logs
-    assert news_logger.error.call_count == 2
-    for log_call in news_logger.error.call_args_list:
-        assert log_call.args[0] == "finnhub_news_request_failed"
-        assert log_call.kwargs["error_type"] == "ValueError"
-        assert log_call.kwargs["status_code"] == 200
-    parallel_logger.error.assert_not_called()
+    output = rendered_operator_output()
+    # Positive control: both tickers' failures rendered, once each, with safe fields.
+    assert output.count("finnhub_news_request_failed") == 2
+    assert '"error_type": "ValueError"' in output
+    assert '"status_code": 200' in output
+    assert "fetch_item_failed" not in output, "the per-ticker handler owns this error; the parallel seam must stay silent"
+    # ...and the credential, endpoint, and vendor text stayed out.
+    assert secret not in output
+    assert endpoint not in output
+    assert "synthetic JSON parse failure" not in output
+    assert "token=" not in output
 
 
 @pytest.mark.parametrize(
@@ -100,144 +221,151 @@ def test_analyst_rating_fetch_redacts_request_errors_through_parallel_seam(
     failure: str,
     expected_error_type: str,
     expected_status_code: int,
-    monkeypatch: pytest.MonkeyPatch,
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
 ) -> None:
+    """Both failure classes keep the type and status and drop the message, per ticker.
+
+    The fetcher's own ``_AnalystRequestError``/``_TransientAnalystRequestError`` retain
+    only bounded fields; this asserts that what the *rendered* stream shows matches that
+    promise, driven through the real parallel seam.
+    """
     secret = "synthetic-analyst-token-unique"
-    request_urls: list[str] = []
 
     class JsonErrorResponse(httpx.Response):
         def json(self, **kwargs: Any) -> Any:
             raise ValueError(f"synthetic JSON parse failure at {self.request.url}")
 
-    class MockClient:
-        def __init__(self, timeout: int):
-            self.timeout = timeout
+    def _respond(request: httpx.Request) -> httpx.Response:
+        if failure == "json":
+            return JsonErrorResponse(200, request=request)
+        return httpx.Response(503, request=request)
 
-        def __enter__(self) -> Any:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-            return None
-
-        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
-            request = httpx.Request("GET", url, params=params)
-            request_urls.append(str(request.url))
-            response_type = JsonErrorResponse if failure == "json" else httpx.Response
-            return response_type(200 if failure == "json" else 503, request=request)
-
-    monkeypatch.setattr(analyst_source.httpx, "Client", MockClient)
-
-    def fetch_request_failure_for_ticker(ticker: str, trading_date: date) -> Any:
-        fetcher = AnalystRatingFetcher(api_key=secret, tickers=[ticker], retry_attempts=1, retry_delay=0)
-        return fetcher.fetch(trading_date).to_dicts()
-
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(analyst_source, "logger") as analyst_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-        patch("equity_lake.sources.base.logger") as base_logger,
-    ):
-        result = fetch_items_parallel(
-            ["AAPL", "MSFT"],
-            fetch_request_failure_for_ticker,
-            date(2024, 1, 2),
-            max_workers=2,
-        )
-
-    assert result == []
-    assert len(request_urls) == 2
-    assert all(secret in request_url and "/stock/recommendation" in request_url for request_url in request_urls)
-
-    captured_logs = repr((analyst_logger.mock_calls, parallel_logger.mock_calls, base_logger.mock_calls))
-    assert secret not in captured_logs
-    assert analyst_source.FINNHUB_BASE_URL not in captured_logs
-    assert f"/stock/recommendation?symbol=AAPL&token={secret}" not in captured_logs
-    assert f"/stock/recommendation?symbol=MSFT&token={secret}" not in captured_logs
-    assert analyst_logger.error.call_count == 2
-    for log_call in analyst_logger.error.call_args_list:
-        assert log_call.args[0] == "analyst_rating_request_failed"
-        assert log_call.kwargs["error_type"] == expected_error_type
-        assert log_call.kwargs["status_code"] == expected_status_code
-    parallel_logger.error.assert_not_called()
-
-
-def test_analyst_rating_shape_error_logs_safe_response_type_via_parallel_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret = "synthetic-analyst-shape-token-unique"
-    request_urls: list[str] = []
-
-    class MockClient:
-        def __init__(self, timeout: int):
-            self.timeout = timeout
-
-        def __enter__(self) -> Any:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-            return None
-
-        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
-            request = httpx.Request("GET", url, params=params)
-            request_urls.append(str(request.url))
-            return httpx.Response(200, request=request, json={"unexpected": "shape"})
-
-    monkeypatch.setattr(analyst_source.httpx, "Client", MockClient)
+    requests = vendor_transport(_respond)
 
     def fetch_for_ticker(ticker: str, trading_date: date) -> Any:
         fetcher = AnalystRatingFetcher(api_key=secret, tickers=[ticker], retry_attempts=1, retry_delay=0)
         return fetcher.fetch(trading_date).to_dicts()
 
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(analyst_source, "logger") as analyst_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-    ):
-        result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
+    result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
 
     assert result == []
-    assert len(request_urls) == 4 and all(secret in url for url in request_urls)
-    captured_logs = repr((analyst_logger.mock_calls, parallel_logger.mock_calls))
-    assert secret not in captured_logs
-    assert analyst_source.FINNHUB_BASE_URL not in captured_logs
-    warning_events = [call.args[0] for call in analyst_logger.warning.call_args_list]
-    assert warning_events.count("analyst_rating_invalid_recommendation_response") == 2
-    assert warning_events.count("No analyst ratings fetched") == 2
-    parallel_logger.error.assert_not_called()
+    assert len(requests) == 2
+    assert all(request.url.params["token"] == secret for request in requests)
+    assert all(request.url.path.endswith("/stock/recommendation") for request in requests), (
+        "the first endpoint fails, so the second is never requested"
+    )
+
+    output = rendered_operator_output()
+    # Positive control: one safe diagnostic per ticker.
+    assert output.count("analyst_rating_request_failed") == 2
+    assert f'"error_type": "{expected_error_type}"' in output
+    assert f'"status_code": {expected_status_code}' in output
+    assert "fetch_item_failed" not in output
+    # ...and no credential, URL, or vendor message.
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
+    assert f"/stock/recommendation?symbol=AAPL&token={secret}" not in output
+    assert f"/stock/recommendation?symbol=MSFT&token={secret}" not in output
+    assert "synthetic JSON parse failure" not in output
+    assert "token=" not in output
 
 
-def test_analyst_rating_normalization_error_is_sanitized_for_parallel_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret = "synthetic-analyst-normalize-token-unique"
-    unsafe_message = f"failed at https://finnhub.io/api/v1?token={secret}"
+def test_analyst_rating_shape_error_logs_safe_response_type_via_parallel_seam(
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
+) -> None:
+    """A 200 carrying the wrong shape must warn, per ticker, with the type and nothing else.
 
-    def fail_normalization(*args: Any, **kwargs: Any) -> Any:
-        raise ValueError(unsafe_message)
+    The vendor drift itself is harmless; the risk is the log line that describes it.
+    Assert the outcome — empty result, one safe diagnostic per ticker, no credential
+    anywhere rendered — rather than counting event names.
+    """
+    secret = "synthetic-analyst-shape-token-unique"
 
-    monkeypatch.setattr(analyst_source, "ensure_columns", fail_normalization)
-    monkeypatch.setattr(AnalystRatingFetcher, "_get_recommendation", lambda fetcher, ticker: [{"strongBuy": 1}])
-    monkeypatch.setattr(AnalystRatingFetcher, "_get_price_target", lambda fetcher, ticker: {})
+    def _unexpected_shape(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, request=request, json={"unexpected": "shape"})
 
-    def fail_fetch(ticker: str, trading_date: date) -> Any:
+    requests = vendor_transport(_unexpected_shape)
+
+    def fetch_for_ticker(ticker: str, trading_date: date) -> Any:
         fetcher = AnalystRatingFetcher(api_key=secret, tickers=[ticker], retry_attempts=1, retry_delay=0)
         return fetcher.fetch(trading_date).to_dicts()
 
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(analyst_source, "logger") as analyst_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-    ):
-        result = fetch_items_parallel(["AAPL", "MSFT"], fail_fetch, date(2024, 1, 2), max_workers=2)
+    result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
 
     assert result == []
-    captured_logs = repr((analyst_logger.mock_calls, parallel_logger.mock_calls))
-    assert secret not in captured_logs
-    assert "https://finnhub.io/api/v1" not in captured_logs
-    assert analyst_logger.error.call_count == 2
-    for log_call in analyst_logger.error.call_args_list:
-        assert log_call.args[0] == "analyst_ratings_normalization_failed"
-        assert log_call.kwargs["error_type"] == "ValueError"
-        assert log_call.kwargs["status_code"] is None
-    assert parallel_logger.error.call_count == 2
-    for log_call in parallel_logger.error.call_args_list:
-        assert log_call.kwargs["error"] == "Analyst ratings normalization failed"
+    assert len(requests) == 4 and all(secret in str(request.url) for request in requests)
+
+    output = rendered_operator_output()
+    # Positive control: the warning rendered with the response *type* — one per ticker.
+    assert len(_RESPONSE_TYPE_WARNING.findall(output)) == 2
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
+
+
+def test_analyst_normalization_failure_renders_no_credential_anywhere(
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
+) -> None:
+    """A credential-bearing normalization exception must not reach the operator.
+
+    Real failure, no mocks of our code: the price-target answer is a nested object
+    echoing the request URL for one ticker and a string for another, so
+    ``pl.DataFrame`` raises ``ComputeError`` whose message embeds ``?token=...``.
+    The fetcher must surface the error *type* and a fixed message only, and the
+    exception handed to the parallel seam must carry neither message nor cause.
+    """
+    secret = "synthetic-analyst-normalize-token-unique"
+    echoed_url = f"{analyst_source.FINNHUB_BASE_URL}/stock/price-target?symbol=AAPL&token={secret}"
+
+    def _vendor(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/stock/recommendation"):
+            return httpx.Response(
+                200,
+                request=request,
+                json=[{"period": "2024-01", "strongBuy": 2, "buy": 1, "hold": 1, "sell": 0, "strongSell": 0}],
+            )
+        if request.url.params["symbol"] == "AAPL":
+            # Vendor drift: a nested object that echoes the credentialed request URL.
+            return httpx.Response(200, request=request, json={"targetMean": {"request_url": echoed_url}, "numberOfAnalysts": 4})
+        return httpx.Response(200, request=request, json={"targetMean": "123.45", "numberOfAnalysts": 4})
+
+    requests = vendor_transport(_vendor)
+
+    fetcher = AnalystRatingFetcher(api_key=secret, tickers=["AAPL", "MSFT"], retry_attempts=1, retry_delay=0)
+    with pytest.raises(RuntimeError) as caught:
+        fetcher.fetch(date(2024, 1, 2))
+
+    # The credential really did reach the vendor, and the vendor echoed it back into
+    # the exception normalization had to sanitise.
+    assert len(requests) == 4 and all(request.url.params["token"] == secret for request in requests)
+    assert str(caught.value) == "Analyst ratings normalization failed"
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    assert secret not in repr(caught.value)
+    assert secret not in "".join(traceback.format_exception(caught.value))
+
+    output = rendered_operator_output()
+    # Positive control: the operator still got the safe diagnostic...
+    assert "ComputeError" in output
+    # ...and no message, URL, or token followed it.
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
+
+    def _fetch_pair(ticker: str, trading_date: date) -> Any:
+        pair = AnalystRatingFetcher(api_key=secret, tickers=["AAPL", "MSFT"], retry_attempts=1, retry_delay=0)
+        return pair.fetch(trading_date).to_dicts()
+
+    result = fetch_items_parallel(["AAPL", "MSFT"], _fetch_pair, date(2024, 1, 2), max_workers=2)
+
+    assert result == []
+    output = rendered_operator_output()
+    # The parallel seam must re-render the sanitized message, not the raw exception.
+    assert "Analyst ratings normalization failed" in output
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
 
 
 @pytest.mark.parametrize(
@@ -247,178 +375,223 @@ def test_analyst_rating_normalization_error_is_sanitized_for_parallel_seam(monke
 def test_analyst_transient_request_failures_retry_and_decode_success(
     failure_kind: str,
     expected_status_code: int | None,
-    monkeypatch: pytest.MonkeyPatch,
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
 ) -> None:
+    """Two failed attempts per ticker must be retried, and logged only as mechanics.
+
+    The vendor message carries ``?token=...`` on purpose. tenacity's retry line comes
+    from ``core.retry._log_safe_retry`` through the logger bound at import time, so a
+    patched ``sources.base.logger`` never sees it — only the rendered stream does.
+    """
     secret = "synthetic-analyst-retry-token-unique"
     counts = {ticker: {"recommendation": 0, "price-target": 0} for ticker in ("AAPL", "MSFT")}
-    request_urls: list[str] = []
     state_lock = Lock()
 
-    class MockClient:
-        def __init__(self, timeout: int):
-            self.timeout = timeout
+    def _respond(request: httpx.Request) -> httpx.Response:
+        ticker = request.url.params["symbol"]
+        endpoint = request.url.path.rsplit("/", maxsplit=1)[-1]
+        with state_lock:
+            counts[ticker][endpoint] += 1
+            attempt = counts[ticker][endpoint]
 
-        def __enter__(self) -> Any:
-            return self
+        if endpoint == "recommendation" and attempt <= 2:
+            unsafe_message = f"synthetic provider failure token={secret} at {request.url}"
+            if failure_kind == "connect":
+                raise httpx.ConnectError(unsafe_message, request=request)
+            if failure_kind == "read_timeout":
+                raise httpx.ReadTimeout(unsafe_message, request=request)
+            return httpx.Response(int(failure_kind), request=request)
 
-        def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-            return None
+        if endpoint == "recommendation":
+            return httpx.Response(
+                200,
+                request=request,
+                json=[{"period": "2024-01", "strongBuy": 2, "buy": 1, "hold": 1, "sell": 0, "strongSell": 0}],
+            )
+        return httpx.Response(200, request=request, json={"targetMean": 123.45, "targetMedian": 120.0, "numberOfAnalysts": 4})
 
-        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
-            request = httpx.Request("GET", url, params=params)
-            ticker = params["symbol"]
-            endpoint = url.rsplit("/", maxsplit=1)[-1]
-            with state_lock:
-                counts[ticker][endpoint] += 1
-                attempt = counts[ticker][endpoint]
-                request_urls.append(str(request.url))
-
-            if endpoint == "recommendation" and attempt <= 2:
-                unsafe_message = f"synthetic provider failure token={secret} at {request.url}"
-                if failure_kind == "connect":
-                    raise httpx.ConnectError(unsafe_message, request=request)
-                if failure_kind == "read_timeout":
-                    raise httpx.ReadTimeout(unsafe_message, request=request)
-                return httpx.Response(int(failure_kind), request=request)
-
-            if endpoint == "recommendation":
-                return httpx.Response(
-                    200,
-                    request=request,
-                    json=[{"period": "2024-01", "strongBuy": 2, "buy": 1, "hold": 1, "sell": 0, "strongSell": 0}],
-                )
-            return httpx.Response(200, request=request, json={"targetMean": 123.45, "targetMedian": 120.0, "numberOfAnalysts": 4})
-
-    monkeypatch.setattr(analyst_source.httpx, "Client", MockClient)
+    requests = vendor_transport(_respond)
 
     def fetch_for_ticker(ticker: str, trading_date: date) -> Any:
         fetcher = AnalystRatingFetcher(api_key=secret, tickers=[ticker], retry_attempts=3, retry_delay=0)
         return fetcher.fetch(trading_date).to_dicts()
 
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(analyst_source, "logger") as analyst_logger,
-        patch("equity_lake.sources.base.logger") as base_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-    ):
-        result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
+    result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
 
     assert len(result) == 2
     assert {row["ticker"] for row in result} == {"AAPL", "MSFT"}
     assert all(row["consensus_label"] == "strong_buy" and row["consensus_score"] == 1.25 for row in result)
     assert all(row["price_target_mean"] == 123.45 for row in result)
     assert all(values == {"recommendation": 3, "price-target": 1} for values in counts.values())
-    assert len(request_urls) == 8
-    assert all(secret in url and "/stock/" in url for url in request_urls)
+    assert len(requests) == 8
+    assert all(secret in str(request.url) and "/stock/" in str(request.url) for request in requests)
 
-    assert base_logger.warning.call_count == 4
-    retry_calls = base_logger.warning.call_args_list
-    assert all(call.args[0] == "retrying" for call in retry_calls)
-    assert all(call.kwargs["error_type"] == analyst_source._TransientAnalystRequestError.__name__ for call in retry_calls)
-    assert all(call.kwargs["status_code"] == expected_status_code for call in retry_calls)
-    assert sorted(call.kwargs["attempt"] for call in retry_calls) == [1, 1, 2, 2]
-    analyst_logger.error.assert_not_called()
-    assert sum(call.args[0] == "Fetched analyst ratings" for call in analyst_logger.info.call_args_list) == 2
-    parallel_logger.error.assert_not_called()
-
-    captured_logs = repr((base_logger.mock_calls, analyst_logger.mock_calls, parallel_logger.mock_calls))
-    assert secret not in captured_logs
-    assert analyst_source.FINNHUB_BASE_URL not in captured_logs
-    assert "synthetic provider failure" not in captured_logs
+    output = rendered_operator_output()
+    # Positive control: exactly four retry events rendered (two per ticker), and the
+    # attempt numbers prove the retry actually advanced instead of one line repeating.
+    assert output.count(_RETRY_EVENT) == 4
+    assert sorted(_RETRY_ATTEMPT.findall(output)) == ["1", "1", "2", "2"]
+    if expected_status_code is None:
+        assert '"status_code": null' in output
+    else:
+        assert f'"status_code": {expected_status_code}' in output
+    # Positive control: both fetches did eventually succeed and no error was logged.
+    assert output.count("Fetched analyst ratings") == 2
+    assert "analyst_rating_request_failed" not in output
+    assert "fetch_item_failed" not in output
+    # The retry line is the leak class: no credential, URL, or vendor text in it.
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
+    assert "synthetic provider failure" not in output
+    assert "token=" not in output
 
 
 @pytest.mark.parametrize(("failure_kind", "expected_requests_per_ticker"), [("401", 1), ("shape", 2)])
 def test_analyst_nontransient_failures_are_not_retried(
     failure_kind: str,
     expected_requests_per_ticker: int,
-    monkeypatch: pytest.MonkeyPatch,
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
 ) -> None:
+    """A 401 and a malformed body are terminal: one attempt, no retry line, safe fields only.
+
+    The request counter is the evidence for "not retried"; the rendered warning/error
+    count is the positive control that something *was* reported for each ticker.
+    """
     secret = "synthetic-analyst-no-retry-token-unique"
     counts = {ticker: {"recommendation": 0, "price-target": 0} for ticker in ("AAPL", "MSFT")}
-    request_urls: list[str] = []
     state_lock = Lock()
 
-    class MockClient:
-        def __init__(self, timeout: int):
-            self.timeout = timeout
+    def _respond(request: httpx.Request) -> httpx.Response:
+        ticker = request.url.params["symbol"]
+        endpoint = request.url.path.rsplit("/", maxsplit=1)[-1]
+        with state_lock:
+            counts[ticker][endpoint] += 1
+        if endpoint == "recommendation" and failure_kind == "401":
+            return httpx.Response(401, request=request)
+        if endpoint == "recommendation" and failure_kind == "shape":
+            return httpx.Response(200, request=request, json={"unexpected": "shape"})
+        return httpx.Response(200, request=request, json={"targetMean": 123.45})
 
-        def __enter__(self) -> Any:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-            return None
-
-        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
-            request = httpx.Request("GET", url, params=params)
-            ticker = params["symbol"]
-            endpoint = url.rsplit("/", maxsplit=1)[-1]
-            with state_lock:
-                counts[ticker][endpoint] += 1
-                request_urls.append(str(request.url))
-            if endpoint == "recommendation" and failure_kind == "401":
-                return httpx.Response(401, request=request)
-            if endpoint == "recommendation" and failure_kind == "shape":
-                return httpx.Response(200, request=request, json={"unexpected": "shape"})
-            return httpx.Response(200, request=request, json={"targetMean": 123.45})
-
-    monkeypatch.setattr(analyst_source.httpx, "Client", MockClient)
+    requests = vendor_transport(_respond)
 
     def fetch_for_ticker(ticker: str, trading_date: date) -> Any:
         fetcher = AnalystRatingFetcher(api_key=secret, tickers=[ticker], retry_attempts=3, retry_delay=0)
         return fetcher.fetch(trading_date).to_dicts()
 
-    with (
-        patch("equity_lake.sources.base.throttle"),
-        patch.object(analyst_source, "logger") as analyst_logger,
-        patch("equity_lake.sources.base.logger") as base_logger,
-        patch("equity_lake.ingestion.parallel.logger") as parallel_logger,
-    ):
-        result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
+    result = fetch_items_parallel(["AAPL", "MSFT"], fetch_for_ticker, date(2024, 1, 2), max_workers=2)
 
     assert result == []
     assert all(sum(values.values()) == expected_requests_per_ticker for values in counts.values())
     assert all(values["recommendation"] == 1 for values in counts.values())
-    assert all(secret in url and "/stock/" in url for url in request_urls)
-    assert sum("/stock/recommendation" in url for url in request_urls) == 2
-    assert sum("/stock/price-target" in url for url in request_urls) == (0 if failure_kind == "401" else 2)
-    base_logger.warning.assert_not_called()
-    assert analyst_logger.error.call_count == (2 if failure_kind == "401" else 0)
+    assert all(secret in str(request.url) and "/stock/" in str(request.url) for request in requests)
+    assert sum("/stock/recommendation" in str(request.url) for request in requests) == 2
+    assert sum("/stock/price-target" in str(request.url) for request in requests) == (0 if failure_kind == "401" else 2)
+
+    output = rendered_operator_output()
+    # Positive control: the terminal failure was reported once per ticker, safely...
     if failure_kind == "401":
-        assert all(call.kwargs["error_type"] == "HTTPStatusError" for call in analyst_logger.error.call_args_list)
-        assert all(call.kwargs["status_code"] == 401 for call in analyst_logger.error.call_args_list)
+        assert output.count("analyst_rating_request_failed") == 2
+        assert '"status_code": 401' in output
+        assert '"error_type": "HTTPStatusError"' in output
     else:
-        assert sum(call.args[0] == "analyst_rating_invalid_recommendation_response" for call in analyst_logger.warning.call_args_list) == 2
-    parallel_logger.error.assert_not_called()
+        assert output.count("analyst_rating_invalid_recommendation_response") == 2
+        assert "analyst_rating_request_failed" not in output
+    # ...and no retry line was rendered at all: the retry budget went unused.
+    assert _RETRY_EVENT not in output
+    assert secret not in output
+    assert analyst_source.FINNHUB_BASE_URL not in output
+    assert "token=" not in output
 
-    captured_logs = repr((base_logger.mock_calls, analyst_logger.mock_calls, parallel_logger.mock_calls))
-    assert secret not in captured_logs
-    assert analyst_source.FINNHUB_BASE_URL not in captured_logs
+
+@pytest.mark.parametrize(
+    ("fetcher_type", "expected_event", "endpoint", "disable_var"),
+    [
+        (EarningsTranscriptFetcher, "transcript_fetch_failed", transcript_source.FINNHUB_BASE_URL, None),
+        (StockTwitsFetcher, "stocktwits_symbol_failed", stocktwits_source.STOCKTWITS_API_URL, "enabled"),
+    ],
+)
+def test_provider_401_renders_no_token_or_access_token(
+    fetcher_type: type[Any],
+    expected_event: str,
+    endpoint: str,
+    disable_var: str | None,
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+    rendered_operator_output: Callable[[], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected credential must not be echoed back in the diagnostic that reports it.
+
+    Both fetchers put the secret in the query string (``token=`` / ``access_token=``),
+    and both authenticate through ``raise_for_status``. The rendered error must name the
+    event, ticker, type and status — and nothing an operator could replay.
+    """
+    secret = "synthetic-provider-401-credential-unique"
+
+    requests = vendor_transport(lambda request: httpx.Response(401, request=request))
+
+    monkeypatch.setenv("STOCKTWITS_ACCESS_TOKEN", secret)
+    monkeypatch.setenv("STOCKTWITS_ENABLED", "true")
+
+    if disable_var is None:
+        fetcher = fetcher_type(api_key=secret, tickers=["AAPL"], retry_attempts=3, retry_delay=0)
+    else:
+        fetcher = fetcher_type(tickers=["AAPL"], retry_attempts=3, retry_delay=0)
+    result = fetcher.fetch(date(2024, 1, 2))
+
+    assert result.is_empty()
+    assert len(requests) == 1, "a 401 is terminal: the retry budget must not reach the network twice"
+    assert secret in str(requests[0].url)
+
+    output = rendered_operator_output()
+    # Positive control: the operator was told about the rejection, in safe fields only.
+    assert expected_event in output
+    assert '"ticker": "AAPL"' in output
+    assert '"error_type": "HTTPStatusError"' in output
+    assert '"status_code": 401' in output
+    # ...and neither the credential nor the URL that carried it survived.
+    assert secret not in output
+    assert "token=" not in output
+    assert "access_token=" not in output
+    assert endpoint not in output
+    assert _RETRY_EVENT not in output
 
 
-def test_analyst_request_exception_string_has_no_raw_message_or_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_analyst_request_exception_string_has_no_raw_message_or_cause(
+    unthrottled_sources: None,
+    vendor_transport: Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]],
+) -> None:
+    """The retryable failure object itself must be inert, not just the log line.
+
+    This is the seam ``fetch`` catches and the parallel worker serialises, so its
+    ``str``/``repr``/traceback — the forms that reach an operator through an unexpected
+    path — must carry no message, no URL, and no cause to walk back to the credential.
+    """
     secret = "synthetic-analyst-exception-token-unique"
 
-    class MockClient:
-        def __init__(self, timeout: int):
-            self.timeout = timeout
+    def _refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"unsafe synthetic cause token={secret} at {request.url}", request=request)
 
-        def __enter__(self) -> Any:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-            return None
-
-        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
-            request = httpx.Request("GET", url, params=params)
-            raise httpx.ConnectError(f"unsafe synthetic cause token={secret} at {request.url}", request=request)
-
-    monkeypatch.setattr(analyst_source.httpx, "Client", MockClient)
+    requests = vendor_transport(_refuse)
     fetcher = AnalystRatingFetcher(api_key=secret, tickers=["AAPL"], retry_attempts=1, retry_delay=0)
 
     with pytest.raises(analyst_source._TransientAnalystRequestError) as caught:
         fetcher._get_json("AAPL", "recommendation")
 
+    assert len(requests) == 1 and requests[0].url.params["token"] == secret
     assert str(caught.value) == "Finnhub analyst ratings request failed"
-    assert secret not in str(caught.value)
     assert caught.value.__cause__ is None
+    # Production raises ``from None``: the raw exception still sits on ``__context__``
+    # (that is what the credential-bearing transport message is), so suppression is
+    # load-bearing and is asserted through the forms that actually get rendered.
     assert caught.value.__suppress_context__
+    assert secret in "".join(traceback.format_exception(caught.value.__context__))
+    rendered = "\n".join((str(caught.value), repr(caught.value), "".join(traceback.format_exception(caught.value))))
+    assert secret not in rendered
+    assert "unsafe synthetic cause" not in rendered
+    assert analyst_source.FINNHUB_BASE_URL not in rendered
+    assert "token=" not in rendered

@@ -85,6 +85,27 @@ unified `equity` CLI. When guidance conflicts, follow this order:
   pre-commit, MkDocs Material. Layout reference:
   `docs/developer-guide/project-structure.md`.
 
+### Writing tests
+
+- Add a test only if you can name the bug it catches. Prefer extending a
+  parametrized test over adding a new one. Never edit an assertion just to make
+  it pass.
+- Assert on public inputs and outputs. Use real objects; fake only network,
+  clock and vendor APIs. Do not patch our own modules — a test that asserts we
+  called our own function restates the implementation.
+- Never assert on private functions, internal call order, or log text. Never
+  compare exact floats (`pytest.approx`, `rtol=`) or large golden snapshots
+  without a stated reason.
+- Test at the level that owns the behaviour: unit for return and feature maths,
+  calendars, time zones, corporate actions, look-ahead leakage; integration for
+  ingest → storage → read back on `tmp_path`, schema contracts, the Hamilton DAG
+  on a tiny fixture, source-failure fallback; e2e for a few CLI runs on a frozen
+  dataset. Do not restate at one level what another level already proves.
+- Invariants beat examples: "changing future prices must not change past
+  features" is worth more than five hand-computed rows.
+- Every command still needs a help-scan test, but as a row in the parametrized
+  harness in `tests/unit/test_cli_unified.py` — not a new function.
+
 ### Change matrix
 
 | Change type | Required accompanying work |

@@ -1,5 +1,6 @@
 """Unit tests for daily EOD data ingestion orchestration."""
 
+import errno
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -8,81 +9,11 @@ from unittest.mock import patch
 import pandas as pd
 import polars as pl
 import pytest
+from deltalake import DeltaTable, write_deltalake
 
 from equity_lake.ingestion.orchestrator import fetch_market_data, run_daily_ingestion
-from equity_lake.ingestion.types import SourceStatus
+from equity_lake.ingestion.types import MARKET_DIR_MAP, SourceStatus
 from equity_lake.ingestion.writers import upsert_dataset, validate_schema
-from equity_lake.sources import CNAshareFetcher, HKSGEquityFetcher, USEquityFetcher
-
-# =============================================================================
-# Test Market Data Fetchers
-# =============================================================================
-
-
-class TestUSEquityFetcher:
-    """Tests for US equity data fetcher."""
-
-    def test_initialization(self) -> None:
-        """Test fetcher initialization."""
-        fetcher = USEquityFetcher()
-        assert fetcher.tickers is not None
-        assert len(fetcher.tickers) > 0
-        assert "AAPL" in fetcher.tickers
-
-    def test_initialization_custom_tickers(self) -> None:
-        """Test fetcher with custom tickers."""
-        custom_tickers = ["AAPL", "GOOGL"]
-        fetcher = USEquityFetcher(tickers=custom_tickers)
-        assert fetcher.tickers == custom_tickers
-
-    @pytest.mark.slow
-    @pytest.mark.integration
-    @pytest.mark.network
-    def test_fetch_real_data(self) -> None:
-        """Test fetching real data from yfinance (integration test)."""
-        fetcher = USEquityFetcher(tickers=["AAPL"])
-        trading_date = date(2024, 1, 2)  # Known trading day
-
-        df = fetcher.fetch(trading_date)
-
-        assert not df.is_empty()
-        assert "ticker" in df.columns
-        assert "AAPL" in df["ticker"].to_list()
-
-
-class TestCNAshareFetcher:
-    """Tests for China A-share data fetcher."""
-
-    def test_initialization(self) -> None:
-        """Test fetcher initialization."""
-        fetcher = CNAshareFetcher()
-        assert fetcher is not None
-
-    @pytest.mark.slow
-    @pytest.mark.integration
-    @pytest.mark.network
-    def test_fetch_real_data(self) -> None:
-        """Test fetching real data from akshare (integration test)."""
-        fetcher = CNAshareFetcher()
-        trading_date = date(2024, 1, 2)  # Known trading day
-
-        df = fetcher.fetch(trading_date)
-
-        # Note: akshare may return empty data for dates without trading
-        # We're mainly testing it doesn't crash
-        assert isinstance(df, pl.DataFrame)
-
-
-class TestHKSGEquityFetcher:
-    """Tests for HK/SG equity data fetcher."""
-
-    def test_initialization(self) -> None:
-        """Test fetcher initialization."""
-        fetcher = HKSGEquityFetcher()
-        assert fetcher.hk_tickers is not None
-        assert fetcher.sg_tickers is not None
-        assert "0700.HK" in fetcher.hk_tickers
-
 
 # =============================================================================
 # Test Data Writers
@@ -92,31 +23,19 @@ class TestHKSGEquityFetcher:
 class TestPartitionedParquetWriter:
     """Tests for Parquet writer."""
 
-    def test_upsert_dataset(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """Test writing DataFrame to Delta storage."""
-        with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
-            success = upsert_dataset(sample_ohlcv_data, "us_equity", date(2024, 1, 1), dry_run=False)
-
-        assert success is True
-
-        from deltalake import DeltaTable
-
-        market_dir = tmp_path / "us_equity"
-        dt = DeltaTable(str(market_dir))
-        assert dt.version() >= 0
-
     def test_write_empty_dataframe(self, tmp_path: Path) -> None:
-        """Test writing empty DataFrame."""
-        success = upsert_dataset(pd.DataFrame(), "us_equity", date(2024, 1, 1), dry_run=False)
+        """An empty frame is refused, and nothing is created under the selected lake."""
+        success = upsert_dataset(pd.DataFrame(), "us_equity", date(2024, 1, 1), dry_run=False, lake_dir=tmp_path)
 
         assert success is False
+        assert list(tmp_path.rglob("*")) == []
 
     def test_write_dry_run(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """Test dry run mode."""
-        with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
-            success = upsert_dataset(sample_ohlcv_data, "us_equity", date(2024, 1, 1), dry_run=True)
+        """A dry run reports success without persisting anything to the lake."""
+        success = upsert_dataset(sample_ohlcv_data, "us_equity", date(2024, 1, 1), dry_run=True, lake_dir=tmp_path)
 
         assert success is True
+        assert list(tmp_path.rglob("*")) == []
 
 
 # =============================================================================
@@ -126,24 +45,6 @@ class TestPartitionedParquetWriter:
 
 class TestSchemaValidation:
     """Tests for schema validation."""
-
-    def test_valid_schema(self, sample_ohlcv_data: pl.DataFrame) -> None:
-        """Test validation of valid schema."""
-        is_valid = validate_schema(sample_ohlcv_data, "test")
-        assert is_valid is True
-
-    def test_missing_required_columns(self) -> None:
-        """Test validation with missing columns."""
-        invalid_data = pd.DataFrame(
-            {
-                "ticker": ["AAPL"],
-                "date": [date(2024, 1, 1)],
-                # Missing: open, high, low, close, volume
-            }
-        )
-
-        is_valid = validate_schema(invalid_data, "test")
-        assert is_valid is False
 
     def test_all_null_column(self) -> None:
         """Test validation with all-null column."""
@@ -203,48 +104,58 @@ class TestOutcomeTruthfulness:
         assert results["macro"].status is SourceStatus.NO_DATA
         assert results["macro"].succeeded is False
 
-    def test_parallel_write_exception_is_isolated_and_other_market_survives(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """W02/F09: a write exception in one market must not erase the run; the
-        other market writes, the failing market is FAILED with its root cause."""
+    @pytest.mark.slow  # real Delta write + parallel executor: ~3s
+    @pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+    def test_parallel_write_exception_is_isolated_and_other_market_survives(self, tmp_path: Path, parallel: bool) -> None:
+        """W02/F09: one market's delta write failure must not cost another market its rows.
 
-        def fake_write(df: pl.DataFrame, market: str, trading_date: date, dry_run: bool, lake_dir: Path | None = None) -> bool:
-            if market == "us_equity":
-                raise ValueError("disk full")
-            return True
+        The fault is injected at the Delta boundary (``write_deltalake``), so the
+        storage path really runs: ``cn_ashare`` is written for real and read back,
+        while ``krx_equity`` fails and leaves no partially written table. Both
+        branches must report the same isolation.
+        """
+        trading_date = date(2024, 1, 4)
 
+        def fetch(market: str, _trading_date: date, **_kwargs: Any) -> pl.DataFrame:
+            if market == "cn_ashare":
+                return _ohlcv_frame(["600000"], trading_date, mic="XSHG")
+            return _ohlcv_frame(["005930"], trading_date, mic="XKRX")
+
+        real_write = write_deltalake  # the vendor function bound in equity_lake.storage.delta
+
+        def flaky_write(table_uri: str, *args: Any, **kwargs: Any) -> None:
+            if "krx_equity" in table_uri:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(table_uri, *args, **kwargs)
+
+        fetch_seam = (
+            "equity_lake.ingestion.orchestrator.fetch_market_data_with_config" if parallel else "equity_lake.ingestion.orchestrator.fetch_market_data"
+        )
         with (
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data_with_config", return_value=sample_ohlcv_data),
-            patch("equity_lake.ingestion.orchestrator._write_market", side_effect=fake_write),
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
+            patch(fetch_seam, side_effect=fetch),
+            patch("equity_lake.storage.delta.write_deltalake", side_effect=flaky_write),
         ):
-            results = run_daily_ingestion(date(2024, 1, 4), ["us_equity", "cn_ashare"], dry_run=False, parallel=True)
+            results = run_daily_ingestion(
+                trading_date,
+                ["krx_equity", "cn_ashare"],
+                dry_run=False,
+                parallel=parallel,
+                explicit_tickers=["005930", "600000"],
+                skip_existing=False,
+                lake_dir=tmp_path,
+            )
 
-        assert results["us_equity"].status is SourceStatus.FAILED
-        assert "disk full" in (results["us_equity"].error or "")
+        assert results["krx_equity"].status is SourceStatus.FAILED
+        assert results["krx_equity"].succeeded is False
+        assert results["krx_equity"].error
+        # A failed write leaves no table behind for the next run to trust.
+        assert not (tmp_path / MARKET_DIR_MAP["krx_equity"]).exists()
+
         assert results["cn_ashare"].status is SourceStatus.WRITTEN
         assert results["cn_ashare"].succeeded is True
-
-    def test_serial_write_exception_matches_parallel_isolation(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """W02/F09: the serial path isolates write exceptions with the same
-        statuses and retained cause as the parallel path."""
-
-        def fake_write(df: pl.DataFrame, market: str, trading_date: date, dry_run: bool, lake_dir: Path | None = None) -> bool:
-            if market == "us_equity":
-                raise ValueError("disk full")
-            return True
-
-        with (
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data", return_value=sample_ohlcv_data),
-            patch("equity_lake.ingestion.orchestrator._write_market", side_effect=fake_write),
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            results = run_daily_ingestion(date(2024, 1, 4), ["us_equity", "cn_ashare"], dry_run=False, parallel=False)
-
-        assert results["us_equity"].status is SourceStatus.FAILED
-        assert "disk full" in (results["us_equity"].error or "")
-        assert results["cn_ashare"].status is SourceStatus.WRITTEN
+        written = DeltaTable(str(tmp_path / MARKET_DIR_MAP["cn_ashare"])).to_pyarrow_table().to_pydict()
+        assert list(written["ticker"]) == ["600000"]
+        assert list(written["close"]) == [100.5]
 
     def test_parallel_fetch_failure_retains_cause(self, tmp_path: Path) -> None:
         """W02/F08/F10: a parallel fetch failure reaches the outcome with cause."""
@@ -273,30 +184,6 @@ class TestPipelineIntegration:
         with pytest.raises(ValueError, match="Unknown market"):
             fetch_market_data("invalid_market", date(2024, 1, 1))
 
-    def test_fetch_market_data_cn_uses_hybrid_fetcher(self) -> None:
-        """CN ingestion should use the hybrid fetcher with built-in fallback."""
-        sample = pd.DataFrame(
-            {
-                "ticker": ["000001"],
-                "date": [date(2024, 1, 1)],
-                "open": [10.0],
-                "high": [11.0],
-                "low": [9.5],
-                "close": [10.5],
-                "volume": [1000],
-                "adj_close": [10.5],
-            }
-        )
-
-        with patch("equity_lake.sources.cn_hybrid.CNHybridFetcher") as mock_fetcher:
-            mock_fetcher.return_value.fetch.return_value = sample
-
-            result = fetch_market_data("cn_ashare", date(2024, 1, 1))
-
-        mock_fetcher.assert_called_once()
-        assert result is not None
-        assert not result.is_empty()
-
     def test_run_daily_ingestion_dry_run(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
         """Test daily ingestion in dry-run mode."""
         with patch("equity_lake.ingestion.orchestrator.fetch_market_data") as mock_fetch:
@@ -315,159 +202,17 @@ class TestPipelineIntegration:
         # W02/F25: a direct dry-run never claims a write; the status is DRY_RUN.
         assert results["us_equity"].status is SourceStatus.DRY_RUN
 
-    def test_skip_existing_marks_already_present_as_success(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """Regression test (P0): an idempotent rerun must not drop already-present markets.
-
-        Previously ``_filter_markets_with_gaps`` dropped already-present markets
-        entirely from the results dict, so the pipeline classified them as
-        required-price failures on the next run.
-
-        With the SourceOutcome refactor, the test also asserts the skipped vs
-        written distinction is observable — the original motivation for the
-        structured outcome.
-        """
-        # ``us`` already has the date -> skipped as already-present.
-        # ``cn`` is missing -> fetched (we return sample data so the write succeeds).
-        from equity_lake.core.config import TickerConfig
-
-        us_tickers = set(TickerConfig().get_tickers_for_market("us", active_only=True))
-
-        def coverage(market: str, market_dir: Path, trading_date: date, con: Any, lake_dir: Path | None = None) -> tuple[bool, set[str]]:
-            return (True, us_tickers) if market == "us_equity" else (False, set())
-
-        with (
-            patch("equity_lake.ingestion.orchestrator._read_partition_coverage", side_effect=coverage),
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data", return_value=sample_ohlcv_data),
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            results = run_daily_ingestion(
-                date(2024, 1, 4),
-                ["us", "cn"],
-                dry_run=True,
-                parallel=False,
-            )
-
-        assert results["us_equity"].succeeded is True  # already-present, not re-fetched
-        assert results["us_equity"].status is SourceStatus.SKIPPED_EXISTING
-        assert results["cn_ashare"].succeeded is True  # newly fetched
-        # W02/F25: dry-run cn is simulated (DRY_RUN), never WRITTEN.
-        assert results["cn_ashare"].status is SourceStatus.DRY_RUN
-
-    def test_corrupt_partition_not_treated_as_present(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """A partition that exists but fails schema validation must be re-fetched.
-
-        Regression guard for the partition-validity check: previously any
-        ``COUNT(*) > 0`` was treated as "present", so a corrupt or all-null-key
-        partition would be trusted as ``SKIPPED_EXISTING`` success. With the
-        read-back validator, an invalid partition falls through to re-fetch.
-        """
-        # ``us`` exists (has_date True) but is corrupt (validate_schema False).
-        # ``cn`` is missing entirely -> fetched.
-        with (
-            patch("equity_lake.ingestion.orchestrator._read_partition_coverage", return_value=(False, set())),
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data", return_value=sample_ohlcv_data),
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            results = run_daily_ingestion(
-                date(2024, 1, 4),
-                ["us", "cn"],
-                dry_run=True,
-                parallel=False,
-            )
-
-        # Both markets were re-fetched (not skipped) and simulated as DRY_RUN
-        # writes in dry-run mode.
-        assert "us_equity" not in {m for m in results if results[m].status is SourceStatus.SKIPPED_EXISTING}
-        assert results["us_equity"].status is SourceStatus.DRY_RUN
-        assert results["cn_ashare"].status is SourceStatus.DRY_RUN
-
-    def test_write_partition_structure(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """Test that Delta table is created on write."""
-        with patch("equity_lake.storage.delta.LAKE_DIR", tmp_path):
-            upsert_dataset(sample_ohlcv_data, "us_equity", date(2024, 1, 1), dry_run=False)
-
-        from deltalake import DeltaTable
-
-        market_dir = tmp_path / "us_equity"
-        dt = DeltaTable(str(market_dir))
-        assert dt.version() >= 0
-        pdf = dt.to_pandas()
-        assert len(pdf) > 0
-
-
-# =============================================================================
-# Test Date Handling
-# =============================================================================
-
-
-class TestDateHandling:
-    """Tests for date handling and edge cases."""
-
-    @pytest.mark.network
-    def test_weekend_date(self) -> None:
-        """Test handling of weekend dates."""
-        fetcher = USEquityFetcher(tickers=["AAPL"])
-        weekend_date = date(2024, 1, 6)  # Saturday
-
-        # Should not crash, may return empty DataFrame
-        df = fetcher.fetch(weekend_date)
-        assert isinstance(df, pl.DataFrame)
-
-    @pytest.mark.network
-    def test_future_date(self) -> None:
-        """Test handling of future dates."""
-        fetcher = USEquityFetcher(tickers=["AAPL"])
-        future_date = date(2030, 1, 1)
-
-        # Should not crash, will return empty DataFrame
-        df = fetcher.fetch(future_date)
-        assert isinstance(df, pl.DataFrame)
-
-
-# =============================================================================
-# Performance Tests
-# =============================================================================
-
-
-class TestPerformance:
-    """Performance tests for data ingestion."""
-
-    @pytest.mark.slow
-    def test_large_ticker_list(self) -> None:
-        """Test fetching with large ticker list."""
-        large_ticker_list = [f"TICKER{i}" for i in range(100)]
-        fetcher = USEquityFetcher(tickers=large_ticker_list)
-
-        # Should initialize without issues
-        assert len(fetcher.tickers) == 100
-
-    @pytest.mark.network
-    def test_concurrent_fetches(self) -> None:
-        """Test that multiple fetches don't interfere."""
-        fetcher = USEquityFetcher(tickers=["AAPL"])
-        trading_date = date(2024, 1, 2)
-
-        # Fetch multiple times
-        df1 = fetcher.fetch(trading_date)
-        df2 = fetcher.fetch(trading_date)
-
-        # Both should return DataFrames
-        assert isinstance(df1, pl.DataFrame)
-        assert isinstance(df2, pl.DataFrame)
-
 
 # =============================================================================
 # W03/F04/F05: explicit scope through all five markets + ticker-aware existing data
 # =============================================================================
 
 
-def _ohlcv_frame(tickers: list[str], trading_date: date) -> pl.DataFrame:
+def _ohlcv_frame(tickers: list[str], trading_date: date, mic: str = "XNAS") -> pl.DataFrame:
     return pl.DataFrame(
         {
             "ticker": list(tickers),
-            "mic": ["XNAS"] * len(tickers),
+            "mic": [mic] * len(tickers),
             "date": [trading_date] * len(tickers),
             "open": [100.0] * len(tickers),
             "high": [101.0] * len(tickers),
@@ -664,25 +409,45 @@ class TestTickerAwareExistingData:
         assert results["us_equity"].status is SourceStatus.SKIPPED_EXISTING
         mock_fetch.assert_not_called()
 
-    def test_corrupt_partition_is_refetched_in_full(self, tmp_path: Path) -> None:
-        """A schema-invalid partition cannot prove presence, so the full scope is fetched."""
+    @pytest.mark.parametrize("damage", ["invalid_schema", "corrupt_delta_log"])
+    def test_corrupt_partition_is_refetched_in_full(self, tmp_path: Path, damage: str) -> None:
+        """A partition that cannot prove presence is re-fetched for the full scope.
+
+        The damage is real on disk: either a Delta table missing the required OHLCV
+        columns, or an unreadable Delta log. A validator that trusted either one
+        would keep serving stale data forever, and silencing the read error would
+        look the same as "the partition is fine".
+        """
         trading_date = date(2024, 1, 2)
-        self._write_partition(tmp_path, ["AAPL"], trading_date)
+        market_path = tmp_path / MARKET_DIR_MAP["us_equity"]
+        market_path.mkdir(parents=True)
+        if damage == "invalid_schema":
+            # No open/high/low/volume: the write boundary would have refused this row.
+            frame = pl.DataFrame({"ticker": ["AAPL"], "date": [trading_date], "close": [100.0]})
+        else:
+            frame = _ohlcv_frame(["AAPL"], trading_date)
+        write_deltalake(str(market_path), frame.to_arrow(), mode="append", partition_by=["date"])
+        if damage == "corrupt_delta_log":
+            commit = sorted((market_path / "_delta_log").glob("*.json"))[0]
+            commit.write_text("{not a valid Delta commit log", encoding="utf-8")
         captured: list[list[str] | None] = []
 
         def spy(mkt: str, trading_date: date, **kwargs: Any) -> pl.DataFrame:
             captured.append(kwargs.get("explicit_tickers"))
             return pl.DataFrame()
 
-        with (
-            patch("equity_lake.ingestion.orchestrator._read_partition_coverage", return_value=(False, {"AAPL"})),
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data", side_effect=spy),
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            run_daily_ingestion(trading_date, ["us_equity"], dry_run=True, parallel=False, explicit_tickers=["AAPL", "MSFT"])
+        with patch("equity_lake.ingestion.orchestrator.fetch_market_data", side_effect=spy):
+            results = run_daily_ingestion(
+                trading_date,
+                ["us_equity"],
+                dry_run=True,
+                parallel=False,
+                explicit_tickers=["AAPL", "MSFT"],
+                lake_dir=tmp_path,
+            )
 
-        assert captured == [["AAPL", "MSFT"]]
+        assert results["us_equity"].status is not SourceStatus.SKIPPED_EXISTING
+        assert captured == [["AAPL", "MSFT"]]  # the full scope, not just the missing ticker
 
     def test_direct_ingest_dry_run_writes_nothing(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
         """W03: a direct ingest dry-run leaves no partition on disk."""
@@ -768,27 +533,3 @@ class TestSessionScheduling:
 
         assert results["cn_ashare"].status is SourceStatus.NO_DATA
         assert results["cn_ashare"].succeeded is False
-
-    def test_hk_sg_union_session_still_fetches(self, tmp_path: Path, sample_ohlcv_data: pl.DataFrame) -> None:
-        """An XHKG-only session schedules hk_sg_equity (union) rather than skipping it."""
-        with (
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data", return_value=sample_ohlcv_data) as mock_fetch,
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            results = run_daily_ingestion(date(2024, 8, 9), ["hk_sg_equity"], dry_run=True, parallel=False, skip_existing=False)
-
-        mock_fetch.assert_called_once()
-        assert results["hk_sg_equity"].status is SourceStatus.DRY_RUN
-
-    def test_hk_sg_common_holiday_is_not_scheduled(self, tmp_path: Path) -> None:
-        """When both XHKG and XSES are closed, hk_sg_equity is a planned skip."""
-        with (
-            patch("equity_lake.ingestion.orchestrator.fetch_market_data") as mock_fetch,
-            patch("equity_lake.ingestion.orchestrator.LAKE_DIR", tmp_path),
-            patch("equity_lake.storage.delta.LAKE_DIR", tmp_path),
-        ):
-            results = run_daily_ingestion(date(2024, 3, 29), ["hk_sg_equity"], dry_run=False, parallel=False, skip_existing=False)
-
-        mock_fetch.assert_not_called()
-        assert results["hk_sg_equity"].status is SourceStatus.NOT_SCHEDULED
