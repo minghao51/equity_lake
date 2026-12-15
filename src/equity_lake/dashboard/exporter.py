@@ -17,22 +17,32 @@ from equity_lake.core.paths import LOGS_DIR, PIPELINE_RESULTS_GLOB
 from equity_lake.dashboard._common import MARKET_DATASETS, load_health_report, load_update_history, summarize_dataset
 from equity_lake.dashboard.components import Notice, notice_class
 from equity_lake.dashboard.pages import NAV_LINKS, STATIC_PAGES, page_spec
+from equity_lake.monitoring.health import health_evidence_state
 
 # Update-history rows rendered on the static Updates page.
 _EXPORT_HISTORY_LIMIT = 20
 
+#: What an empty alert list means depends on the *evidence*, not on the list length.
+_HEALTH_EMPTY_TEXT: dict[Notice, str] = {
+    Notice.UNAVAILABLE: "No health report was exported; health evidence is unavailable.",
+    Notice.PARTIAL: "Health evidence is partial: no health check was verified. Do not read this as a pass.",
+    Notice.WARNING: "Health checks reported alerts.",
+    Notice.SUCCESS: "No health alerts were exported.",
+}
 
-def _alerts_html(entries: list[str], empty_text: str) -> str:
+
+def _alerts_html(entries: list[str], state: str) -> str:
     """Render alert entries through the shared state vocabulary.
 
-    An alert is a warning; an empty alert list is a *check that passed*, so it is a
-    success notice rather than a warning-coloured "nothing here". State meaning comes
-    from :mod:`equity_lake.dashboard.components`, so the static site and the app
-    cannot drift into different colour semantics.
+    An alert is a warning. An empty alert list is a pass *only* when the report
+    carries verified checks; a missing or vacuously-N/A report is unknown/partial.
+    State meaning comes from :mod:`equity_lake.dashboard.components`, so the static
+    site and the app cannot drift into different colour semantics.
     """
-    if not entries:
-        return f'<li class="{notice_class(Notice.SUCCESS)}">{_escape(empty_text)}</li>'
-    return "".join(f'<li class="{notice_class(Notice.WARNING)}">{_escape(entry)}</li>' for entry in entries)
+    if entries:
+        return "".join(f'<li class="{notice_class(Notice.WARNING)}">{_escape(entry)}</li>' for entry in entries)
+    notice = Notice(state)
+    return f'<li class="{notice_class(notice)}">{_escape(_HEALTH_EMPTY_TEXT[notice])}</li>'
 
 
 def _escape(value: Any) -> str:
@@ -133,10 +143,12 @@ class DashboardExporter:
         body: str,
         intro: str | None = None,
     ) -> str:
-        nav = "".join(
-            (f'<a class="nav-link{" active" if href == active_href else ""}" href="{_escape(href)}">{_escape(label)}</a>')
-            for label, href in NAV_LINKS
-        )
+        nav_parts: list[str] = []
+        for label, href in NAV_LINKS:
+            active = href == active_href
+            current = ' aria-current="page"' if active else ""
+            nav_parts.append(f'<a class="nav-link{" active" if active else ""}" href="{_escape(href)}"{current}>{_escape(label)}</a>')
+        nav = "".join(nav_parts)
         intro_html = f'<p class="subtitle">{_escape(intro)}</p>' if intro else ""
         page_title = _escape(title)
         return f"""<!doctype html>
@@ -281,8 +293,8 @@ class DashboardExporter:
             "</tr>"
             for dataset in payload["datasets"]
         )
-        alerts = payload.get("health", {}).get("alerts", []) if payload.get("health") else []
-        alerts_html = _alerts_html(list(alerts), "No health alerts were exported.")
+        alerts = (payload.get("health") or {}).get("alerts", [])
+        alerts_html = _alerts_html(list(alerts), health_evidence_state(payload.get("health")))
         body = f"""
       <section class="grid">{cards_html}</section>
       <section class="card">
@@ -357,7 +369,7 @@ class DashboardExporter:
 
     def _render_health(self, payload: dict[str, Any]) -> str:
         health = payload.get("health") or {"alerts": [], "metrics": {}}
-        alerts_html = _alerts_html(list(health.get("alerts", [])), "No health alerts were exported.")
+        alerts_html = _alerts_html(list(health.get("alerts", [])), health_evidence_state(payload.get("health")))
         metrics_html = _escape(json.dumps(health.get("metrics", {}), indent=2, default=str))
         body = f"""
       <section class="grid">

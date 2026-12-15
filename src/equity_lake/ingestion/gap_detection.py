@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 from datetime import date, timedelta
 from pathlib import Path
+from types import TracebackType
 
 import duckdb
 import structlog
@@ -78,12 +79,13 @@ class GapDetector:
     def __enter__(self) -> GapDetector:
         return self
 
-    def __exit__(self, *args: object) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()
-
-    def _scan_source(self, market: str) -> str:
-        market_path = self.lake_path / market
-        return f"delta_scan('{market_path}')"
 
     def find_missing_dates(
         self,
@@ -128,37 +130,39 @@ class GapDetector:
         end_date: date,
         business_days_only: bool,
     ) -> list[tuple[str, date]]:
-        scan = self._scan_source(market)
+        trading_dates: list[date] = []
         if business_days_only:
             trading_dates = _expected_trading_dates(market, start_date, end_date)
             if not trading_dates:
                 return []
-            placeholders = ", ".join(f"'{d.isoformat()}'" for d in trading_dates)
-            # Filter on the outer query (where alias `d` is in scope), NOT inside
-            # the date_range CTE — `d` is only introduced by `FROM date_range d`.
-            business_day_filter = f"AND d.date IN ({placeholders})"
-        else:
-            business_day_filter = ""
-
-        query = f"""
+        # The scan path, window, ticker, session list and calendar switch are all
+        # bound parameters: no query text is rebuilt per call (PERF-4). The
+        # session filter stays on the outer query where alias `d` is in scope.
+        connection = self._connection()
+        return list(
+            connection.execute(
+                """
         WITH date_range AS (
             SELECT generate_series::DATE AS date
-            FROM generate_series($1::DATE, $2::DATE, INTERVAL '1 day')
+            FROM generate_series($2::DATE, $3::DATE, INTERVAL '1 day')
         ),
         existing_dates AS (
             SELECT DISTINCT date
-            FROM {scan}
-            WHERE ticker = $3
-              AND date BETWEEN $1 AND $2
-        )
-        SELECT $3::VARCHAR AS ticker, d.date
+            FROM delta_scan($1)
+            WHERE ticker = $4
+              AND date BETWEEN $2 AND $3
+        ),
+        sessions AS (SELECT UNNEST($5::DATE[]) AS date)
+        SELECT $4::VARCHAR AS ticker, d.date
         FROM date_range d
         LEFT JOIN existing_dates e ON d.date = e.date
         WHERE e.date IS NULL
-        {business_day_filter}
+          AND (NOT CAST($6 AS BOOLEAN) OR d.date IN (SELECT date FROM sessions))
         ORDER BY d.date
-        """
-        return list(self._connection().execute(query, [start_date, end_date, ticker]).fetchall())
+                """,
+                (str(self.lake_path / market), start_date, end_date, ticker, trading_dates, business_days_only),
+            ).fetchall()
+        )
 
     def _query_missing_all(
         self,
@@ -167,36 +171,46 @@ class GapDetector:
         end_date: date,
         business_days_only: bool,
     ) -> list[tuple[str, date]]:
-        scan = self._scan_source(market)
+        trading_dates: list[date] = []
         if business_days_only:
             trading_dates = _expected_trading_dates(market, start_date, end_date)
             if not trading_dates:
                 return []
-            placeholders = ", ".join(f"'{d.isoformat()}'" for d in trading_dates)
-            # Filter on the final SELECT (alias `dt`), NOT inside the date_range CTE.
-            business_day_filter = f"AND dt.date IN ({placeholders})"
-        else:
-            business_day_filter = ""
-
-        query = f"""
+        # Existing dates are bounded to the requested window, but the ticker
+        # universe comes from the whole table: a ticker with only older rows is
+        # still reported as entirely missing in that window. The universe uses
+        # a column-only DISTINCT scan; session filtering stays on the final
+        # SELECT where alias `dt` is in scope (PERF-4).
+        connection = self._connection()
+        return list(
+            connection.execute(
+                """
         WITH date_range AS (
             SELECT generate_series::DATE AS date
-            FROM generate_series($1::DATE, $2::DATE, INTERVAL '1 day')
+            FROM generate_series($2::DATE, $3::DATE, INTERVAL '1 day')
         ),
         existing_data AS (
             SELECT DISTINCT ticker, date
-            FROM {scan}
+            FROM delta_scan($1)
+            WHERE date BETWEEN $2 AND $3
+        ),
+        ticker_universe AS (
+            SELECT DISTINCT ticker
+            FROM delta_scan($1)
         ),
         date_ticker_combos AS (
             SELECT t.ticker, d.date
-            FROM (SELECT DISTINCT ticker FROM existing_data) t
+            FROM ticker_universe t
             CROSS JOIN date_range d
-        )
+        ),
+        sessions AS (SELECT UNNEST($4::DATE[]) AS date)
         SELECT dt.ticker, dt.date
         FROM date_ticker_combos dt
         LEFT JOIN existing_data ed ON dt.ticker = ed.ticker AND dt.date = ed.date
         WHERE ed.date IS NULL
-        {business_day_filter}
+          AND (NOT CAST($5 AS BOOLEAN) OR dt.date IN (SELECT date FROM sessions))
         ORDER BY dt.ticker, dt.date
-        """
-        return list(self._connection().execute(query, [start_date, end_date]).fetchall())
+                """,
+                (str(self.lake_path / market), start_date, end_date, trading_dates, business_days_only),
+            ).fetchall()
+        )

@@ -48,20 +48,31 @@ def config_validate(
         str, typer.Option("--watchlist", "-w", help="Additional watchlist YAML (not selected by default)")
     ] = "config/watchlist.yaml",
     signals: Annotated[str, typer.Option("--signals", "-s", help="Additional signals YAML (not selected by default)")] = "config/signals.yaml",
-    all_configs: Annotated[bool, typer.Option("--all", help="Also validate watchlist and signals; default scope is tickers only")] = False,
+    rss_feeds: Annotated[str, typer.Option("--rss-feeds", help="Additional RSS feed YAML (not selected by default)")] = "config/rss_feeds.yaml",
+    social_sources: Annotated[
+        str, typer.Option("--social-sources", help="Additional social-source YAML (not selected by default)")
+    ] = "config/social_sources.yaml",
+    all_configs: Annotated[
+        bool, typer.Option("--all", help="Also validate watchlist, signals, RSS/social YAML and Settings; default scope is tickers only")
+    ] = False,
 ) -> None:
     """Validate tickers.yaml by default; explicitly select other YAML files or use --all."""
     from pathlib import Path
 
     from equity_lake.config.validators import (
+        validate_rss_feeds,
         validate_signals,
+        validate_social_sources,
         validate_tickers,
         validate_watchlist,
     )
+    from equity_lake.core.config import Settings
 
     tickers_path = Path(tickers)
     watchlist_path = Path(watchlist)
     signals_path = Path(signals)
+    rss_feeds_path = Path(rss_feeds)
+    social_sources_path = Path(social_sources)
     all_errors: list[str] = []
     has_warnings = False
 
@@ -82,12 +93,26 @@ def config_validate(
         selected_configs.append(("watchlist", watchlist_path, validate_watchlist))
     if all_configs or ctx.get_parameter_source("signals") is ParameterSource.COMMANDLINE:
         selected_configs.append(("signals", signals_path, validate_signals))
+    if all_configs or ctx.get_parameter_source("rss_feeds") is ParameterSource.COMMANDLINE:
+        selected_configs.append(("rss_feeds", rss_feeds_path, validate_rss_feeds))
+    if all_configs or ctx.get_parameter_source("social_sources") is ParameterSource.COMMANDLINE:
+        selected_configs.append(("social_sources", social_sources_path, validate_social_sources))
 
     for _name, path, validator in selected_configs:
         typer.echo(f"Validating {path}...")
         errors = validator(path)
         all_errors.extend(errors)
         typer.echo(f"  {'OK' if not errors else f'{len(errors)} error(s)'}")
+
+    if all_configs:
+        typer.echo("Validating Settings (config/settings.yaml + EQUITY_* env)...")
+        try:
+            Settings()
+        except Exception as exc:
+            all_errors.append(f"Settings validation failed: {exc}")
+            typer.echo("  1 error(s)")
+        else:
+            typer.echo("  OK")
 
     if all_errors:
         typer.secho("\nValidation FAILED:", fg=typer.colors.RED)
@@ -135,7 +160,7 @@ def _load_parquet(path: str) -> Any:
 def validate_check(
     path: Annotated[str, typer.Argument(help="Path to parquet file or directory")],
     data_type: Annotated[str, typer.Option("--type", "-t", help="price, macro, news")] = "price",
-    strict: Annotated[bool, typer.Option("--strict", help="Fail on warnings")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="Fail on warnings (unknown type, drift, profiling failures)")] = False,
 ) -> None:
     """Validate data against schema and produce quality metrics."""
     from rich.console import Console
@@ -231,7 +256,10 @@ def validate_drift(
     if report.has_drift:
         console.print(f"[red]Drift detected in {len(report.columns)} column(s):[/red]")
         for col, metrics in report.columns.items():
-            console.print(f"  {col}: {metrics['pct_change']:.1%} change")
+            # Mean drift may be absent when std/min/max drift fires (e.g. a
+            # zero-mean baseline), so render whichever statistics are present.
+            changes = ", ".join(f"{key}={value:.1%}" for key, value in metrics.items())
+            console.print(f"  {col}: {changes}")
         raise typer.Exit(1)
     else:
         console.print("[green]No significant drift detected[/]")

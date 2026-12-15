@@ -2,12 +2,15 @@
 
 from datetime import date
 from pathlib import Path
+from threading import Lock
 
 import pytest
 
 import equity_lake.signals.generators.meta_label as meta_label_module
+import equity_lake.signals.scanner as scanner_module
 from equity_lake.core.instruments import InstrumentKey
 from equity_lake.signals.generators.backtest import BacktestSignalGenerator
+from equity_lake.signals.generators.base import GenerationOutcome, SignalGenerator
 from equity_lake.signals.generators.meta_label import MetaLabelSignalGenerator
 from equity_lake.signals.models import Signal, SignalConfig, Watchlist
 from equity_lake.signals.scanner import SignalScanner
@@ -74,6 +77,53 @@ def test_scanner_format_signals() -> None:
 
     table_output = scanner.format_signals(signals, "table")
     assert "SIGNAL REPORT" in table_output
+
+
+class _RecordingGenerator(SignalGenerator):
+    """Generate no signals but record call order, overlap and cleanup."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.calls: list[str] = []
+        self.closed = 0
+        self.active = 0
+        self.max_active = 0
+        self.lock = Lock()
+
+    def generate(self, instrument: InstrumentKey, target_date: date) -> None:
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.calls.append(instrument.symbol)
+            self.active -= 1
+        return None
+
+    def generate_outcome(self, instrument: InstrumentKey, target_date: date) -> GenerationOutcome:
+        self.generate(instrument, target_date)
+        return GenerationOutcome(status="no_condition")
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def test_scanner_sequential_scan_keeps_outcome_order_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PERF-6: max_workers is inert; sequential calls keep order and close runs once."""
+    monkeypatch.setattr(scanner_module, "is_instrument_trading_day", lambda _instrument, _date: True)
+    config = SignalConfig(backtest={"enabled": True}, sentiment={"enabled": False}, ml={"enabled": False})
+    instruments = [InstrumentKey(market="us_equity", mic="XNAS", symbol=symbol) for symbol in ("AAPL", "MSFT", "NVDA")]
+
+    with SignalScanner(config, Watchlist(name="Test", tickers=[]), max_workers=4, instruments=instruments) as scanner:
+        generator = _RecordingGenerator()
+        scanner._generators_by_name["backtest"] = generator
+        report = scanner.scan_report(date(2024, 1, 5))
+        assert scanner.max_workers == 4
+        assert generator.calls == [instrument.symbol for instrument in instruments]
+        assert generator.max_active == 1
+        assert [outcome.ticker for outcome in report.outcomes] == [instrument.symbol for instrument in instruments]
+        assert [outcome.generator for outcome in report.outcomes] == ["backtest"] * len(instruments)
+        assert report.signals == []
+
+    assert generator.closed == 1
 
 
 def test_scanner_uses_meta_label_generator_when_v2_mode_enabled(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

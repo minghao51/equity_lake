@@ -91,7 +91,7 @@ class ValidationPipeline:
         errors.extend(self._custom_checks(df_polars, data_type))
 
         return ValidationResult(
-            success=len(errors) == 0,
+            success=len(errors) == 0 and not (self.strict and warnings),
             schema_valid=schema_valid,
             profile_valid=profile_valid,
             drift_detected=drift_detected,

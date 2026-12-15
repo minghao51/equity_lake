@@ -1000,6 +1000,26 @@ def test_signals_surfaces_a_corrupt_history_and_a_stale_run(monkeypatch: pytest.
     assert any("9 days old" in detail for detail in stale_panel.details)
 
 
+@pytest.mark.parametrize("history_status", ["missing", "available"])
+def test_signals_without_a_successful_scan_is_not_stale(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, history_status: str) -> None:
+    """Missing history and unsuccessful attempts do not establish a stale successful scan."""
+    tracking = import_module("equity_lake.signals.tracking")
+    attempts = [SimpleNamespace(evaluations=[])] if history_status == "available" else []
+    snapshot = SimpleNamespace(
+        recent_reports=attempts,
+        history_status=history_status,
+        last_successful_scan_at=None,
+        stale_run_warning="No successful private tracking scan is recorded; quiet or empty output is not a healthy-day signal.",
+    )
+    monkeypatch.setattr(tracking, "private_tracking_snapshot", lambda **_kwargs: snapshot)
+
+    panel = panels.signals_panel(tmp_path)
+
+    assert panel.notice is components.Notice.UNAVAILABLE
+    assert panel.headline == "No successful private tracking scan is recorded."
+    assert panel.rows == ()
+
+
 def test_signals_without_private_evidence_is_unavailable_not_neutral(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unreadable or unconfigured private state is ``unavailable``, never "no signal"."""
     assert panels.signals_panel(None).notice is components.Notice.UNAVAILABLE

@@ -195,6 +195,36 @@ is impossible: a request a receiver already accepted cannot be recalled, and an
 `expired` row is not evidence that the receiver never saw the event. Dedup keys
 are not, and are never described as, exactly-once delivery.
 
+## Retention and erasure of private history
+
+Private scan reports, opportunity events and delivery rows are retained locally
+until an operator explicitly erases them. There is no TTL, schedule, background
+job or scan-time cleanup: `equity tracking prune` is the only deletion path
+(ADR-0045). It is dry-run by default and prints the counts it would remove
+without writing anything. `--older-than` is a required UTC `YYYY-MM-DD` cutoff;
+only rows strictly older than midnight UTC on that date are in scope. Deletion
+requires the affirmative `--execute` flag:
+
+```bash
+uv run equity tracking prune --older-than 2026-01-01
+uv run equity tracking prune --older-than 2026-01-01 --execute
+```
+
+The command removes only rows in `scan_runs`, `signal_events` and their `outbox`
+children in `data/tracking/tracking.sqlite3` (or the `--data-dir` override).
+`instrument_state` is preserved, including active actions, transition counters
+and last-event times. Schema, stored `payload_json`, webhook payload fields,
+scan report models and read API response shapes are unchanged. A missing
+database is a zero-count result; the command never creates one. The JSON summary
+reports counts only, never private report bodies.
+
+Erasure is local and cannot un-send a request a receiver already accepted; a
+removed `outbox` row is not proof that no receiver saw the event. This command
+never deletes the watchlist, signal-history Delta data, medallion tables, the
+private ledger, ledger events or ledger backups. Ledger event pruning follows
+ADR-0036 and ledger backup-file deletion remains the separate, unauthorized
+policy of ADR-0041.
+
 Live activation remains outside this change. It still needs the operator's
 private endpoint/channel and a scheduler host, and it stays owner-gated. The
 intended scheduler shape is an external local cron or systemd job that invokes

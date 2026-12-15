@@ -1,5 +1,11 @@
 # Equity EOD Data Pipeline - Docker Compose Configuration
 # Orchestrates services for data ingestion and management
+#
+# Settings keys from .env.example are forwarded explicitly to every CLI service:
+# `Settings` has no env_file source, and `.dockerignore` excludes `.env` from the
+# build context. Defaults mirror .env.example / config/settings.yaml, so an unset
+# host key cannot change container behavior. Dead path/mode overrides are omitted;
+# the image itself sets DATA_DIR=/app/data and LOG_DIR=/app/logs.
 
 services:
   # =============================================================================
@@ -17,17 +23,22 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
       # S3 Bucket
-      - S3_BUCKET=${S3_BUCKET:-s3://your-bucket}
-      # Project Configuration
-      - DATA_DIR=/app/data
-      - LOG_DIR=/app/logs
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - S3_BUCKET=${S3_BUCKET:-s3://your-bucket/path/}
+      # Project Configuration (active EQUITY_* keys from .env.example)
+      - EQUITY_CONSOLE__PRIVATE_DIR=${EQUITY_CONSOLE__PRIVATE_DIR:-}
+      - EQUITY_MONITORING__MAX_AGE_DAYS=${EQUITY_MONITORING__MAX_AGE_DAYS:-2}
+      - EQUITY_MONITORING__NULL_THRESHOLD_PCT=${EQUITY_MONITORING__NULL_THRESHOLD_PCT:-5.0}
+      - EQUITY_FEATURES__ENABLE_TEXT_FEATURES=${EQUITY_FEATURES__ENABLE_TEXT_FEATURES:-false}
+      - EQUITY_PROJECT__ENVIRONMENT=${EQUITY_PROJECT__ENVIRONMENT:-development}
+      - EQUITY_SCHEDULE__CRON=${EQUITY_SCHEDULE__CRON:-0 1 * * 1-5}
+      - EQUITY_SCHEDULE__TIMEZONE=${EQUITY_SCHEDULE__TIMEZONE:-Asia/Singapore}
+      - EQUITY_DASHBOARD__OUTPUT_DIR=${EQUITY_DASHBOARD__OUTPUT_DIR:-site}
     volumes:
       # Persist data lake locally
       - ./data:/app/data
       # Persist logs
       - ./logs:/app/logs
-    command: ["equity", "sync", "--bucket", "${S3_BUCKET:-s3://your-bucket}"]
+    command: ["equity", "sync", "--bucket", "${S3_BUCKET:-s3://your-bucket/path/}"]
     profiles:
       - sync
 
@@ -45,10 +56,15 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
-      # Project Configuration
-      - DATA_DIR=/app/data
-      - LOG_DIR=/app/logs
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # Project Configuration (active EQUITY_* keys from .env.example)
+      - EQUITY_CONSOLE__PRIVATE_DIR=${EQUITY_CONSOLE__PRIVATE_DIR:-}
+      - EQUITY_MONITORING__MAX_AGE_DAYS=${EQUITY_MONITORING__MAX_AGE_DAYS:-2}
+      - EQUITY_MONITORING__NULL_THRESHOLD_PCT=${EQUITY_MONITORING__NULL_THRESHOLD_PCT:-5.0}
+      - EQUITY_FEATURES__ENABLE_TEXT_FEATURES=${EQUITY_FEATURES__ENABLE_TEXT_FEATURES:-false}
+      - EQUITY_PROJECT__ENVIRONMENT=${EQUITY_PROJECT__ENVIRONMENT:-development}
+      - EQUITY_SCHEDULE__CRON=${EQUITY_SCHEDULE__CRON:-0 1 * * 1-5}
+      - EQUITY_SCHEDULE__TIMEZONE=${EQUITY_SCHEDULE__TIMEZONE:-Asia/Singapore}
+      - EQUITY_DASHBOARD__OUTPUT_DIR=${EQUITY_DASHBOARD__OUTPUT_DIR:-site}
       - MARKETS=${MARKETS:-us,cn,hk_sg}
     volumes:
       # Mount data lake
@@ -71,8 +87,14 @@ services:
       dockerfile: Dockerfile
     container_name: equity-query
     environment:
-      - DATA_DIR=/app/data
-      - LOG_DIR=/app/logs
+      - EQUITY_CONSOLE__PRIVATE_DIR=${EQUITY_CONSOLE__PRIVATE_DIR:-}
+      - EQUITY_MONITORING__MAX_AGE_DAYS=${EQUITY_MONITORING__MAX_AGE_DAYS:-2}
+      - EQUITY_MONITORING__NULL_THRESHOLD_PCT=${EQUITY_MONITORING__NULL_THRESHOLD_PCT:-5.0}
+      - EQUITY_FEATURES__ENABLE_TEXT_FEATURES=${EQUITY_FEATURES__ENABLE_TEXT_FEATURES:-false}
+      - EQUITY_PROJECT__ENVIRONMENT=${EQUITY_PROJECT__ENVIRONMENT:-development}
+      - EQUITY_SCHEDULE__CRON=${EQUITY_SCHEDULE__CRON:-0 1 * * 1-5}
+      - EQUITY_SCHEDULE__TIMEZONE=${EQUITY_SCHEDULE__TIMEZONE:-Asia/Singapore}
+      - EQUITY_DASHBOARD__OUTPUT_DIR=${EQUITY_DASHBOARD__OUTPUT_DIR:-site}
     volumes:
       - ./data:/app/data
     stdin_open: true
@@ -95,10 +117,14 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
       - S3_BUCKET=${S3_BUCKET:-}
-      - DATA_DIR=/app/data
-      - LOG_DIR=/app/logs
-      - DEV_MODE=true
-      - USE_TEST_DATA=${USE_TEST_DATA:-false}
+      - EQUITY_CONSOLE__PRIVATE_DIR=${EQUITY_CONSOLE__PRIVATE_DIR:-}
+      - EQUITY_MONITORING__MAX_AGE_DAYS=${EQUITY_MONITORING__MAX_AGE_DAYS:-2}
+      - EQUITY_MONITORING__NULL_THRESHOLD_PCT=${EQUITY_MONITORING__NULL_THRESHOLD_PCT:-5.0}
+      - EQUITY_FEATURES__ENABLE_TEXT_FEATURES=${EQUITY_FEATURES__ENABLE_TEXT_FEATURES:-false}
+      - EQUITY_PROJECT__ENVIRONMENT=${EQUITY_PROJECT__ENVIRONMENT:-development}
+      - EQUITY_SCHEDULE__CRON=${EQUITY_SCHEDULE__CRON:-0 1 * * 1-5}
+      - EQUITY_SCHEDULE__TIMEZONE=${EQUITY_SCHEDULE__TIMEZONE:-Asia/Singapore}
+      - EQUITY_DASHBOARD__OUTPUT_DIR=${EQUITY_DASHBOARD__OUTPUT_DIR:-site}
     volumes:
       # Mount source code for live reload
       - .:/app
@@ -125,21 +151,35 @@ services:
     container_name: equity-jupyter
     environment:
       - JUPYTER_ENABLE_LAB=yes
-      - DATA_DIR=/app/data
+      # Empty default: Compose interpolates the whole file before applying
+      # profiles, so a required-value expression here would block every service.
+      # The command below enforces a non-empty token for this profile only.
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:-}
+      - EQUITY_CONSOLE__PRIVATE_DIR=${EQUITY_CONSOLE__PRIVATE_DIR:-}
+      - EQUITY_MONITORING__MAX_AGE_DAYS=${EQUITY_MONITORING__MAX_AGE_DAYS:-2}
+      - EQUITY_MONITORING__NULL_THRESHOLD_PCT=${EQUITY_MONITORING__NULL_THRESHOLD_PCT:-5.0}
+      - EQUITY_FEATURES__ENABLE_TEXT_FEATURES=${EQUITY_FEATURES__ENABLE_TEXT_FEATURES:-false}
+      - EQUITY_PROJECT__ENVIRONMENT=${EQUITY_PROJECT__ENVIRONMENT:-development}
+      - EQUITY_SCHEDULE__CRON=${EQUITY_SCHEDULE__CRON:-0 1 * * 1-5}
+      - EQUITY_SCHEDULE__TIMEZONE=${EQUITY_SCHEDULE__TIMEZONE:-Asia/Singapore}
+      - EQUITY_DASHBOARD__OUTPUT_DIR=${EQUITY_DASHBOARD__OUTPUT_DIR:-site}
     volumes:
       - .:/app
       - ./data:/app/data
       - ./notebooks:/app/notebooks
     ports:
       - "8888:8888"
-    command: [
-      "jupyter", "lab",
-      "--ip=0.0.0.0",
-      "--port=8888",
-      "--no-browser",
-      "--allow-root",
-      "--ServerApp.token=${JUPYTER_TOKEN:-devonly}"
-    ]
+    # No default token: the profile publishes a writable workspace on 0.0.0.0:8888.
+    # Compose escapes $$ to a literal $, so the guard runs in the container shell.
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        if [ -z "$$JUPYTER_TOKEN" ]; then
+          echo "JUPYTER_TOKEN must be set to a non-empty value before starting the jupyter profile" >&2;
+          exit 1;
+        fi;
+        exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --ServerApp.token="$$JUPYTER_TOKEN"
     profiles:
       - jupyter
 

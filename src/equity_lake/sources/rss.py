@@ -30,9 +30,12 @@ def _load_feed_config(config_path: Path | None = None) -> list[dict[str, Any]]:
     if not path.exists():
         logger.warning("rss_feeds_config_not_found", path=str(path))
         return []
+    from equity_lake.config.validators import parse_feed_config
+
     with path.open() as f:
         data = yaml.safe_load(f)
-    return data.get("feeds", []) if data else []
+    # Malformed feed YAML must fail at construction, not degrade to zero feeds.
+    return parse_feed_config(data)
 
 
 def _parse_published(entry: dict[str, Any], fallback: datetime | None = None) -> datetime:

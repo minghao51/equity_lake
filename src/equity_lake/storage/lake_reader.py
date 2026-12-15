@@ -145,6 +145,74 @@ def _factor_on_expr() -> pl.Expr:
     return pl.col("factor_step").reverse().cum_prod().reverse().over("__adjust_key").fill_null(1.0).alias("factor_on")
 
 
+def _split_factor_steps(events: pl.DataFrame) -> pl.DataFrame:
+    """Factor steps per canonical instrument, built with native Polars grouping."""
+    return (
+        events.filter(pl.col("action") == "split")
+        .with_columns((pl.col("market") + pl.lit("/") + pl.col("mic") + pl.lit("/") + pl.col("symbol")).alias("__adjust_key"))
+        .group_by(["__adjust_key", "ex_date"])
+        .agg(pl.col("value").product().alias("factor_step"))
+        .sort(["__adjust_key", "ex_date"])
+        .with_columns(_factor_on_expr())
+    )
+
+
+def _proof_stamp_frame(
+    proofs: Mapping[tuple[str, str, str], CoverageProof],
+    *,
+    coverage_basis: CoverageBasis,
+    decision_date: date,
+) -> pl.DataFrame:
+    """One stamped availability row per canonical identity, joined back to prices.
+
+    Source clocks and ages are resolved per proof (not per price row) while the
+    output schema, dtype and basis-specific nulls stay identical to the read contract.
+    """
+    rows: list[dict[str, object]] = []
+    for identity, proof in proofs.items():
+        if coverage_basis == "source_clock":
+            if not isinstance(proof, ActionCoverageProof):
+                raise AvailabilityContractError("strict read resolved a weak coverage proof")
+            instrument = InstrumentKey(market=identity[0], mic=identity[1], symbol=identity[2])
+            source_age: int | None = (decision_date - source_observable_session(instrument, proof.source_available_at)).days
+        else:
+            source_age = None
+        rows.append(
+            {
+                "market": identity[0],
+                "mic": identity[1],
+                "symbol": identity[2],
+                "action_source_age_days": source_age,
+                "action_coverage_source": proof.source,
+                "action_coverage_start": proof.coverage_start,
+                "action_coverage_end": proof.coverage_end,
+                "action_source_available_at": getattr(proof, "source_available_at", None),
+                "action_source_valid_until": getattr(proof, "source_valid_until", None),
+                "action_coverage_status": proof.coverage_status,
+                "action_coverage_schema_version": proof.coverage_schema_version,
+                "action_coverage_basis": proof.coverage_basis,
+            }
+        )
+    return pl.DataFrame(
+        rows,
+        schema={
+            "market": pl.String,
+            "mic": pl.String,
+            "symbol": pl.String,
+            "action_source_age_days": pl.Int32,
+            "action_coverage_source": pl.String,
+            "action_coverage_start": pl.Date,
+            "action_coverage_end": pl.Date,
+            "action_source_available_at": pl.Datetime("us", "UTC"),
+            "action_source_valid_until": pl.Datetime("us", "UTC"),
+            "action_coverage_status": pl.String,
+            "action_coverage_schema_version": pl.Int8,
+            "action_coverage_basis": pl.String,
+        },
+        orient="row",
+    )
+
+
 def _refuse_mixed_roots(prices: pl.DataFrame, proofs: Sequence[CoverageProof]) -> None:
     """Refuse pairing synthetic demo rows with vendor evidence in one read.
 
@@ -261,14 +329,17 @@ def with_price_adjustment(
     # Exact duplicate source rows are one proof, not competing identity evidence.
     raw_proofs = list({proof.model_dump_json(): proof for proof in raw_proofs}.values())
     _refuse_mixed_roots(identified, raw_proofs)
+    proofs_by_identity: dict[tuple[str, str, str], list[CoverageProof]] = {}
+    proofs_by_symbol: dict[str, list[CoverageProof]] = {}
+    for proof in raw_proofs:
+        proofs_by_identity.setdefault(proof.identity, []).append(proof)
+        proofs_by_symbol.setdefault(proof.symbol, []).append(proof)
     proofs: dict[tuple[str, str, str], CoverageProof] = {}
-    for identity_row in identified.select(*IDENTITY_COLUMNS).unique().to_dicts():
-        key = InstrumentKey(**identity_row)
-        matches = [proof for proof in raw_proofs if proof.identity == key.tuple]
-        instrument_dates = identified.filter((pl.col("market") == key.market) & (pl.col("mic") == key.mic) & (pl.col("symbol") == key.symbol))[
-            "date"
-        ].to_list()
-        instrument_start = min(instrument_dates)
+    # One grouped aggregate replaces a whole-frame filter for every identity.
+    identity_windows = identified.group_by(list(IDENTITY_COLUMNS), maintain_order=True).agg(pl.col("date").min().alias("_instrument_start"))
+    for market, mic, symbol, instrument_start in identity_windows.iter_rows():
+        key = InstrumentKey(market=market, mic=mic, symbol=symbol)
+        matches = proofs_by_identity.get(key.tuple, [])
         covering = [proof for proof in matches if proof.coverage_start <= instrument_start and proof.coverage_end >= decision_date]
         observable: list[CoverageProof] = []
         for proof in covering:
@@ -290,7 +361,7 @@ def with_price_adjustment(
         proofs[key.tuple] = observable[0]
 
     normalized_events: list[dict[str, object]] = []
-    for row in actions.to_dicts():
+    for row in actions.iter_rows(named=True):
         action = row.get("action")
         symbol = row.get("symbol")
         ticker = symbol if symbol is not None else row.get("ticker")
@@ -324,10 +395,8 @@ def with_price_adjustment(
             # never from proofs narrowed to the instruments in this price query.
             candidate_keys = {
                 proof.identity
-                for proof in raw_proofs
-                if proof.symbol == ticker
-                and proof.coverage_start <= ex_date <= proof.coverage_end
-                and (event_source is None or proof.source == event_source.strip())
+                for proof in proofs_by_symbol.get(ticker, ())
+                if proof.coverage_start <= ex_date <= proof.coverage_end and (event_source is None or proof.source == event_source.strip())
             }
         if len(candidate_keys) != 1:
             detail = "ambiguous" if candidate_keys else "unverified"
@@ -337,10 +406,8 @@ def with_price_adjustment(
         selected_proof = proofs.get(key.tuple)
         event_proofs = [
             proof
-            for proof in raw_proofs
-            if proof.identity == key.tuple
-            and proof.coverage_start <= ex_date <= proof.coverage_end
-            and (event_source is None or proof.source == event_source.strip())
+            for proof in proofs_by_identity.get(key.tuple, ())
+            if proof.coverage_start <= ex_date <= proof.coverage_end and (event_source is None or proof.source == event_source.strip())
         ]
         if not event_proofs:
             if selected_proof is not None and event_source is not None and event_source.strip() != selected_proof.source:
@@ -392,9 +459,10 @@ def with_price_adjustment(
             }
         )
     )
+    selected_events = event_frame
     if not event_frame.is_empty():
-        event_frame = event_frame.with_columns(pl.col("ex_date").cast(pl.Date))
-        selected_events = event_frame.filter(pl.col("ex_date") <= pl.lit(decision_date))
+        selected_events = event_frame.with_columns(pl.col("ex_date").cast(pl.Date))
+        selected_events = selected_events.filter(pl.col("ex_date") <= pl.lit(decision_date))
         duplicate_keys = [*IDENTITY_COLUMNS, "ex_date", "action"]
         groups = selected_events.group_by(duplicate_keys).agg(
             pl.col("value").n_unique().alias("values"),
@@ -405,31 +473,13 @@ def with_price_adjustment(
                 identity = (group["market"], group["mic"], group["symbol"])
                 raise AvailabilityContractError(f"conflicting action revisions for {identity} on {group['ex_date']}")
         selected_events = selected_events.unique(subset=duplicate_keys, keep="last")
-        event_rows = selected_events.to_dicts()
-    else:
-        event_rows = []
 
-    splits = [row for row in event_rows if row["action"] == "split"]
+    steps = _split_factor_steps(selected_events)
     indexed = identified.with_row_index("_adjust_row_idx").with_columns(
         (pl.col("market") + pl.lit("/") + pl.col("mic") + pl.lit("/") + pl.col("symbol")).alias("__adjust_key"),
         (pl.col("date") + pl.duration(days=1)).alias("_asof_key"),
     )
-    if splits:
-        step_rows = [
-            {
-                "__adjust_key": f"{row['market']}/{row['mic']}/{row['symbol']}",
-                "ex_date": row["ex_date"],
-                "factor_step": row["value"],
-            }
-            for row in splits
-        ]
-        steps = (
-            pl.DataFrame(step_rows)
-            .group_by(["__adjust_key", "ex_date"])
-            .agg(pl.col("factor_step").product())
-            .sort(["__adjust_key", "ex_date"])
-            .with_columns(_factor_on_expr())
-        )
+    if not steps.is_empty():
         adjusted = (
             indexed.sort(["__adjust_key", "_asof_key"])
             .join_asof(steps, by="__adjust_key", left_on="_asof_key", right_on="ex_date", strategy="forward", check_sortedness=False)
@@ -442,42 +492,15 @@ def with_price_adjustment(
         adjusted = indexed.with_columns(pl.lit(1.0).alias("factor_on"))
     drop_columns = [column for column in ("_adjust_row_idx", "__adjust_key", "_asof_key", "factor_on", "ex_date") if column in adjusted.columns]
     ordered = adjusted.sort("_adjust_row_idx").drop(drop_columns)
-    row_proofs: list[CoverageProof] = []
-    for row in ordered.select(*IDENTITY_COLUMNS, "date").to_dicts():
-        instrument = InstrumentKey(**{column: row[column] for column in IDENTITY_COLUMNS})
-        proof = proofs[(row["market"], row["mic"], row["symbol"])]
-        row_proofs.append(proof)
-    if coverage_basis == "source_clock":
-        source_ages: list[int | None] = []
-        for instrument_row, proof in zip(ordered.select(*IDENTITY_COLUMNS, "date").to_dicts(), row_proofs, strict=True):
-            if not isinstance(proof, ActionCoverageProof):
-                raise AvailabilityContractError("strict read resolved a weak coverage proof")
-            instrument = InstrumentKey(**{column: instrument_row[column] for column in IDENTITY_COLUMNS})
-            source_ages.append((decision_date - source_observable_session(instrument, proof.source_available_at)).days)
-    else:
-        source_ages = [None] * ordered.height
-    return ordered.with_columns(
+    proof_stamps = _proof_stamp_frame(proofs, coverage_basis=coverage_basis, decision_date=decision_date)
+    stamped = ordered.with_columns(
         pl.lit(PRICE_ADJUSTMENT_VERSION).alias("price_adjustment_version"),
         pl.lit(AVAILABILITY_SCHEMA_VERSION, dtype=pl.Int8).alias("availability_schema_version"),
         pl.lit(1, dtype=pl.Int8).alias("action_coverage"),
-        pl.Series("action_source_age_days", source_ages, dtype=pl.Int32),
-        pl.Series("action_coverage_source", [proof.source for proof in row_proofs], dtype=pl.String),
-        pl.Series("action_coverage_start", [proof.coverage_start for proof in row_proofs], dtype=pl.Date),
-        pl.Series("action_coverage_end", [proof.coverage_end for proof in row_proofs], dtype=pl.Date),
-        pl.Series(
-            "action_source_available_at",
-            [getattr(proof, "source_available_at", None) for proof in row_proofs],
-            dtype=pl.Datetime("us", "UTC"),
-        ),
-        pl.Series(
-            "action_source_valid_until",
-            [getattr(proof, "source_valid_until", None) for proof in row_proofs],
-            dtype=pl.Datetime("us", "UTC"),
-        ),
-        pl.Series("action_coverage_status", [proof.coverage_status for proof in row_proofs], dtype=pl.String),
-        pl.Series("action_coverage_schema_version", [proof.coverage_schema_version for proof in row_proofs], dtype=pl.Int8),
-        pl.Series("action_coverage_basis", [proof.coverage_basis for proof in row_proofs], dtype=pl.String),
-    )
+    ).join(proof_stamps, on=list(IDENTITY_COLUMNS), how="left", validate="m:1", maintain_order="left")
+    if stamped["action_coverage_source"].null_count():
+        raise AvailabilityContractError("price row has no resolved action coverage proof")
+    return stamped
 
 
 def factor_snapshot(actions: pl.DataFrame, as_of: date) -> pl.DataFrame:

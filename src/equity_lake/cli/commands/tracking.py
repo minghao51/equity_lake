@@ -338,9 +338,36 @@ def tracking_schedule() -> None:
     typer.echo(json.dumps(tracking.format_schedule_plan(), indent=2))
 
 
+@tracking_app.command("prune")
+def tracking_prune(
+    older_than: Annotated[str, typer.Option("--older-than", help="UTC YYYY-MM-DD cutoff; only strictly older private rows are in scope")],
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run/--execute", help="Print counts only (default); --execute explicitly authorizes deletion"),
+    ] = True,
+    data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Auxiliary data root (tests/local isolation)")] = None,
+) -> None:
+    """Erase old private scan/event/outbox rows only when explicitly executed; never touches ledger backups."""
+    cutoff = _parse_iso_date(older_than, "--older-than")
+    tracking = import_module("equity_lake.signals.tracking")
+    try:
+        with _json_diagnostics_to_stderr():
+            result = tracking.prune_tracking_history(cutoff, dry_run=dry_run, data_dir=data_dir)
+    except Exception as exc:
+        typer.secho(f"Tracking prune failed: {type(exc).__name__}.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(result.model_dump_json(indent=2))
+
+
 @tracking_app.command("deliver")
 def tracking_deliver(
-    enable_live: Annotated[bool, typer.Option("--enable-live", help="Explicitly authorize a webhook send from this invocation")] = False,
+    enable_live: Annotated[
+        bool,
+        typer.Option(
+            "--enable-live",
+            help="Explicitly authorize a webhook send; the URL must be an absolute https:// destination",
+        ),
+    ] = False,
     data_dir: Annotated[Path | None, typer.Option("--data-dir", help="Auxiliary data root")] = None,
     watchlist: Annotated[Path | None, typer.Option("--watchlist", help="Private YAML path used for fresh-condition revalidation")] = None,
     lake_dir: Annotated[Path | None, typer.Option("--lake-dir", help="Medallion lake root for local revalidation")] = None,
@@ -371,6 +398,12 @@ def tracking_deliver(
         return
     # The raw credential URL is read only at the explicitly enabled client seam and is never echoed/logged.
     webhook_url = os.getenv("EQUITY_OPPORTUNITY_WEBHOOK_URL") if enable_live else None
+    if webhook_url:
+        try:
+            tracking.validate_webhook_url(webhook_url)
+        except tracking.TrackingError as exc:
+            typer.secho(f"Delivery refused: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from exc
     try:
         with _json_diagnostics_to_stderr():
             result = tracking.deliver_pending(

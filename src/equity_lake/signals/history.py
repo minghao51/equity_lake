@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -14,12 +18,34 @@ from equity_lake.storage.delta import merge_delta, migrate_parquet_to_delta, rea
 
 logger = structlog.get_logger(__name__)
 
+#: Auxiliary lock beside the signal history; shared by every save/load process.
+MIGRATION_LOCK_FILENAME = ".migration.lock"
+
+
+@contextmanager
+def _migration_lock() -> Iterator[None]:
+    """Serialize legacy signal-history migration across processes on this host."""
+    descriptor = os.open(SIGNALS_DIR / MIGRATION_LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, "r+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
 
 def _ensure_delta_table() -> None:
-    """One-time migration of legacy Hive-partitioned Parquet to Delta (idempotent)."""
-    if SIGNALS_DIR.exists() and not (SIGNALS_DIR / "_delta_log").exists():
-        logger.info("signals_migrating_legacy_parquet_to_delta", path=str(SIGNALS_DIR))
-        migrate_parquet_to_delta("signals", lake_dir=DATA_DIR)
+    """One-time migration of legacy Hive-partitioned Parquet to Delta (idempotent).
+
+    The check and the migration run under one inter-process lock: a reader must never
+    observe a half-built Delta log while another process migrates it.
+    """
+    if not SIGNALS_DIR.exists():
+        return
+    with _migration_lock():
+        if not (SIGNALS_DIR / "_delta_log").exists():
+            logger.info("signals_migrating_legacy_parquet_to_delta", path=str(SIGNALS_DIR))
+            migrate_parquet_to_delta("signals", lake_dir=DATA_DIR)
 
 
 def save_signals(signals: list[Signal], target_date: date) -> None:

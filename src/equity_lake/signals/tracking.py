@@ -36,6 +36,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xc
@@ -332,6 +333,17 @@ class RemovalSummary(_StrictModel):
     unsend_possible: Literal[False] = False
 
 
+class TrackingPruneSummary(_StrictModel):
+    """Counts for one explicit private-history prune; no private row content is echoed (ADR-0045)."""
+
+    older_than: date
+    cutoff: datetime
+    dry_run: bool
+    scan_runs: int = Field(ge=0)
+    signal_events: int = Field(ge=0)
+    outbox: int = Field(ge=0)
+
+
 class PaperReceipt(_StrictModel):
     """One delivery a local in-memory sink accepted; never a remote acknowledgement."""
 
@@ -427,6 +439,16 @@ class DigestSummary(_StrictModel):
 
 class TrackingError(RuntimeError):
     """A local tracking workflow failed closed."""
+
+
+def validate_webhook_url(url: str) -> None:
+    """Refuse a non-HTTPS webhook destination before private intent can be sent.
+
+    The message is fixed and never includes the URL, which may carry credentials.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise TrackingError("opportunity webhook URL must be an absolute https:// destination; no request was sent")
 
 
 class DeliveryAttemptError(RuntimeError):
@@ -1838,6 +1860,7 @@ def _send_http(url: str, payload: OpportunityWebhookPayload) -> None:
     """Credential-bearing client seam. The URL and response body are never logged or persisted."""
     import httpx
 
+    validate_webhook_url(url)
     response = httpx.post(url, json=payload.model_dump(mode="json"), timeout=10.0)
     response.raise_for_status()
 
@@ -1917,6 +1940,7 @@ def deliver_pending(
         if not webhook_url:
             raise TrackingError("opportunity webhook is enabled but EQUITY_OPPORTUNITY_WEBHOOK_URL is missing")
 
+        validate_webhook_url(webhook_url)
         url = webhook_url
 
         def send_webhook(payload: OpportunityWebhookPayload) -> None:
@@ -2044,6 +2068,81 @@ def remove_pending_delivery(event_id: str, *, data_dir: Path | None = None) -> R
     if not _mark_delivery(data_dir, event_id, status="expired", error_code=REMOVED_BY_OPERATOR):
         raise TrackingError("outbox row is not pending; removal only expires a pending row and never un-sends a recorded delivery")
     return RemovalSummary(event_id=event_id)
+
+
+def prune_tracking_history(
+    older_than: date,
+    *,
+    dry_run: bool = True,
+    data_dir: Path | None = None,
+) -> TrackingPruneSummary:
+    """Erase private tracking rows strictly older than a UTC calendar cutoff (ADR-0045).
+
+    Only ``scan_runs``, ``signal_events`` and their ``outbox`` children are in scope;
+    ``instrument_state``, payload models and the database schema are never changed. The
+    default is a zero-write count, and an actual delete runs under the local delivery lock
+    in one SQLite transaction. No ledger events or ledger backups are touched.
+    """
+    cutoff = datetime.combine(older_than, time.min, tzinfo=UTC)
+    cutoff_text = cutoff.isoformat()
+
+    def summary(counts: dict[str, int]) -> TrackingPruneSummary:
+        return TrackingPruneSummary(
+            older_than=older_than,
+            cutoff=cutoff,
+            dry_run=dry_run,
+            scan_runs=counts["scan_runs"],
+            signal_events=counts["signal_events"],
+            outbox=counts["outbox"],
+        )
+
+    def counts_for(connection: sqlite3.Connection) -> dict[str, int]:
+        def count(row: sqlite3.Row | None) -> int:
+            return int(row[0]) if row is not None else 0
+
+        scan_row = connection.execute("SELECT COUNT(*) FROM scan_runs WHERE completed_at < ?", (cutoff_text,)).fetchone()
+        event_row = connection.execute("SELECT COUNT(*) FROM signal_events WHERE created_at < ?", (cutoff_text,)).fetchone()
+        outbox_row = connection.execute(
+            "SELECT COUNT(*) FROM outbox WHERE event_id IN (SELECT event_id FROM signal_events WHERE created_at < ?)",
+            (cutoff_text,),
+        ).fetchone()
+        return {
+            "scan_runs": count(scan_row),
+            "signal_events": count(event_row),
+            "outbox": count(outbox_row),
+        }
+
+    if not tracking_db_path(data_dir).exists():
+        return summary({"scan_runs": 0, "signal_events": 0, "outbox": 0})
+    if dry_run:
+        connection = _open_database(data_dir, writable=False)
+        if connection is None:
+            return summary({"scan_runs": 0, "signal_events": 0, "outbox": 0})
+        try:
+            return summary(counts_for(connection))
+        finally:
+            connection.close()
+    with _delivery_lock(data_dir):
+        connection = _open_database(data_dir, writable=True)
+        assert connection is not None
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            counts = counts_for(connection)
+            if any(counts.values()):
+                connection.execute(
+                    "DELETE FROM outbox WHERE event_id IN (SELECT event_id FROM signal_events WHERE created_at < ?)",
+                    (cutoff_text,),
+                )
+                connection.execute("DELETE FROM signal_events WHERE created_at < ?", (cutoff_text,))
+                connection.execute("DELETE FROM scan_runs WHERE completed_at < ?", (cutoff_text,))
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+    return summary(counts)
 
 
 def live_scan_readiness(
@@ -2324,6 +2423,7 @@ __all__ = [
     "load_private_watchlist",
     "migrate_legacy_watchlist",
     "private_tracking_snapshot",
+    "prune_tracking_history",
     "remove_instrument",
     "remove_pending_delivery",
     "run_paper_shadow",

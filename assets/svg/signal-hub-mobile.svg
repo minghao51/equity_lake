@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="828" viewBox="0 0 1240 828" role="img" aria-labelledby="title desc">
+  <title id="title">Signal Hub wireframe 04: Mobile journey</title>
+  <desc id="desc">Three 390 pixel mobile layouts: the Discover feed, the AAA trigger evidence, and Compare with the two episode values stacked under each metric label.</desc>
+  <defs><style>
+    text{font-family:system-ui,sans-serif;fill:#172923}.brand{font-size:15px;font-weight:750}.hero{font-size:29px;font-weight:760;letter-spacing:-.75px}.head{font-size:19px;font-weight:730}.label{font-size:11px;font-weight:750;letter-spacing:.7px}.body{font-size:14px}.small{font-size:13px}.muted{fill:#4f6159}.green{fill:#165d47}.amber{fill:#714a13}.white{fill:#fff}.strong{font-weight:700}.panel{fill:#fff;stroke:#d5ddd6}.rule{stroke:#dce3dd}
+  </style></defs>
+  <rect width="1240" height="828" fill="#e6ece5"/>
+  <text x="20" y="28" class="label muted">01 / DISCOVER · 390 PX</text><text x="425" y="28" class="label muted">02 / INVESTIGATE · 390 PX</text><text x="830" y="28" class="label muted">03 / COMPARE · 390 PX</text>
+  <g transform="translate(20 44)">
+    <rect width="390" height="746" rx="14" fill="#f4f6f1" stroke="#b3c3b9"/>
+    <text x="18" y="35" class="brand">Equity Lake / Signal Hub</text><text x="372" y="35" text-anchor="end" class="label green">SYNTHETIC TOUR</text>
+    <path d="M0 54h390" class="rule"/>
+    <text x="18" y="82" class="body green strong">Discover</text><text x="112" y="82" class="body muted">Research</text>
+    <text x="18" y="127" class="hero">What stood out?</text><text x="18" y="155" class="small muted">XNAS · Jun 30, 2026 · SMA20</text>
+    <rect x="18" y="174" width="354" height="111" rx="12" class="panel"/>
+    <text x="32" y="203" class="label amber">LATEST ATTEMPT · PARTIAL</text><text x="358" y="203" text-anchor="end" class="small">Jun 30 · 21:10 UTC</text>
+    <text x="32" y="231" class="label green">LAST SUCCESS</text><text x="358" y="231" text-anchor="end" class="small">Jun 29 · 21:10 UTC</text>
+    <text x="32" y="264" class="small strong">2 / 3 evaluated · 1 triggered · 1 blocked</text>
+    <rect x="18" y="302" width="121" height="44" rx="8" class="panel"/><text x="32" y="330" class="body strong">Filters (2) ▾</text><text x="372" y="330" text-anchor="end" class="small muted">3 observations</text>
+    <rect x="18" y="361" width="354" height="90" rx="10" fill="#eaf3ec" stroke="#81a997"/>
+    <text x="32" y="389" class="body strong">XNAS:AAA</text><text x="358" y="389" text-anchor="end" class="label green">UPSIDE CANDIDATE →</text>
+    <text x="32" y="422" class="small muted">+2.60% vs SMA20 · +2.00% trigger</text>
+    <rect x="18" y="463" width="354" height="71" rx="10" class="panel"/>
+    <text x="32" y="491" class="body strong">XNAS:BBB</text><text x="358" y="491" text-anchor="end" class="label muted">NO TRIGGER →</text><text x="32" y="516" class="small muted">Evaluated; condition not met</text>
+    <rect x="18" y="546" width="354" height="71" rx="10" class="panel"/>
+    <text x="32" y="574" class="body strong">XNAS:CCC</text><text x="358" y="574" text-anchor="end" class="label amber">BLOCKED →</text><text x="32" y="599" class="small muted">Required price bar unavailable</text>
+    <rect x="18" y="633" width="354" height="93" rx="10" class="panel"/>
+    <text x="32" y="660" class="label green">FEATURED FINDING</text><text x="32" y="685" class="small strong">A crossing is not performance evidence.</text><text x="32" y="709" class="small green strong">Read finding →</text>
+  </g>
+  <g transform="translate(425 44)">
+    <rect width="390" height="746" rx="14" fill="#f4f6f1" stroke="#b3c3b9"/>
+    <text x="18" y="35" class="brand">Equity Lake / Signal Hub</text><text x="372" y="35" text-anchor="end" class="label green">SYNTHETIC TOUR</text><path d="M0 54h390" class="rule"/>
+    <text x="18" y="83" class="body green strong">← Back to feed</text>
+    <text x="18" y="130" class="hero">XNAS:AAA</text><text x="372" y="126" text-anchor="end" class="label green">UPSIDE CANDIDATE</text>
+    <text x="18" y="157" class="small muted">Jun 30, 2026 · SMA20 v1</text>
+    <rect x="18" y="178" width="354" height="44" rx="9" fill="#165d47"/><text x="195" y="206" text-anchor="middle" class="body strong white">Compare episode →</text>
+    <rect x="18" y="238" width="354" height="320" rx="12" class="panel"/>
+    <text x="32" y="265" class="label green">RECORDED TRIGGER</text><text x="32" y="295" class="head">2.60% above SMA20</text><text x="32" y="323" class="small muted">0.60 percentage points past the trigger.</text>
+    <path d="M39 375h312" stroke="#91a69a" stroke-width="3"/><path d="M195 369v12m78-21v21" stroke="#74897d" stroke-width="2"/><circle cx="296" cy="375" r="6" fill="#165d47" stroke="#fff" stroke-width="2"/>
+    <text x="322" y="354" text-anchor="end" class="small green strong">+2.60%</text><text x="195" y="400" text-anchor="middle" class="small muted">0%</text><text x="310" y="400" text-anchor="end" class="small muted">+2% trigger</text>
+    <path d="M32 420h326m-326 43h326m-326 42h326" class="rule"/>
+    <text x="32" y="447" class="body">Split-adjusted close</text><text x="358" y="447" text-anchor="end" class="body strong">102.60</text>
+    <text x="32" y="490" class="body">20-day average</text><text x="358" y="490" text-anchor="end" class="body strong">100.00</text>
+    <text x="32" y="533" class="body">Trigger used</text><text x="358" y="533" text-anchor="end" class="body strong">+2.00%</text>
+    <rect x="18" y="575" width="354" height="68" rx="10" class="panel"/><text x="32" y="601" class="label amber">CONTEXT UNAVAILABLE</text><text x="32" y="626" class="small muted">No cutoff-qualified context attached.</text>
+    <rect x="18" y="659" width="354" height="67" rx="10" class="panel"/><text x="32" y="685" class="label muted">EVIDENCE RECORD</text><text x="32" y="710" class="small">Partial scan · Jun 30 · 21:10 UTC</text>
+  </g>
+  <g transform="translate(830 44)">
+    <rect width="390" height="746" rx="14" fill="#f4f6f1" stroke="#b3c3b9"/>
+    <text x="18" y="35" class="brand">Equity Lake / Signal Hub</text><text x="372" y="35" text-anchor="end" class="label green">SYNTHETIC TOUR</text><path d="M0 54h390" class="rule"/>
+    <text x="18" y="83" class="body green strong">← Back to XNAS:AAA</text><text x="18" y="129" class="hero">Compare episodes</text><text x="18" y="155" class="small muted">XNAS:AAA · same SMA20 rule version</text>
+    <rect x="18" y="173" width="169" height="68" rx="9" fill="#eaf3ec"/><text x="32" y="199" class="label green">A · SELECTED</text><text x="32" y="224" class="body strong">Jun 30, 2026</text>
+    <rect x="202" y="173" width="170" height="68" rx="9" class="panel"/><text x="216" y="199" class="label muted">B · COMPARISON</text><text x="216" y="224" class="body strong">Jun 29, 2026 ▾</text>
+    <rect x="18" y="257" width="354" height="105" rx="10" class="panel"/>
+    <text x="32" y="282" class="label muted">OUTCOME</text><text x="32" y="311" class="small strong">A</text><text x="62" y="311" class="body green strong">Upside candidate</text><text x="32" y="340" class="small strong">B</text><text x="62" y="340" class="body">Evaluated · no trigger</text>
+    <rect x="18" y="374" width="354" height="105" rx="10" class="panel"/>
+    <text x="32" y="399" class="label muted">DEVIATION</text><text x="32" y="428" class="small strong">A</text><text x="62" y="428" class="body green strong">+2.60%</text><text x="32" y="457" class="small strong">B</text><text x="62" y="457" class="body muted">Not recorded</text>
+    <text x="32" y="507" class="small green strong">Show remaining recorded inputs ↓</text>
+    <rect x="18" y="524" width="354" height="84" rx="10" class="panel"/>
+    <text x="32" y="552" class="label muted">LIMIT</text><text x="32" y="581" class="small">Two episodes do not establish performance.</text>
+    <rect x="18" y="624" width="354" height="102" rx="10" class="panel"/>
+    <text x="32" y="650" class="label green">RELATED FINDING</text><text x="32" y="677" class="small strong">A crossing is not performance evidence.</text><text x="32" y="707" class="small green strong">Read finding →</text>
+  </g>
+  <text x="20" y="815" class="label muted">EQUITY LAKE / MOBILE DESIGN SEQUENCE · SYNTHETIC EXAMPLES ONLY</text>
+</svg>

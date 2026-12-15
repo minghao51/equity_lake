@@ -449,6 +449,9 @@ class FeatureEngineer:
         check, and stamps null clocks/age with ``vendor_events_complete`` — the
         output then passes only the weak writer contract.
         """
+        from bisect import bisect_right
+
+        from equity_lake.backtesting.data_loader import point_in_time_adjustment_boundaries
         from equity_lake.storage.lake_reader import with_price_adjustment
 
         dates = prices["date"].to_list()
@@ -456,19 +459,87 @@ class FeatureEngineer:
         # price-scope selection happens only after the event identity is known.
         source_proofs: list[CoverageProof] = [parse_coverage_proof(row) for row in coverage.to_dicts()]
         instrument_proofs = [proof for proof in source_proofs if proof.identity == instrument.tuple]
-        result_rows: list[pl.DataFrame] = []
-        for index, anchor in enumerate(dates):
+        metadata_dtypes: dict[str, Any] = {
+            "identity_schema_version": pl.Int8,
+            "feature_schema_version": pl.Int8,
+            "price_adjustment_version": pl.String,
+            "availability_schema_version": pl.Int8,
+            "action_coverage": pl.Int8,
+            "action_source_age_days": pl.Int32,
+            "action_coverage_market": pl.String,
+            "action_coverage_mic": pl.String,
+            "action_coverage_symbol": pl.String,
+            "action_coverage_source": pl.String,
+            "action_coverage_start": pl.Date,
+            "action_coverage_end": pl.Date,
+            "action_source_available_at": pl.Datetime("us", "UTC"),
+            "action_source_valid_until": pl.Datetime("us", "UTC"),
+            "action_coverage_status": pl.String,
+            "action_coverage_schema_version": pl.Int8,
+            "action_coverage_basis": pl.String,
+        }
+        # All indicators derive from validated_ohlcv with backward-looking
+        # windows, so a row's value depends only on dates <= that row. Compute
+        # the adjusted frame and the DAG once per adjustment regime (usually
+        # once: no observable split in the window) and slice per anchor instead
+        # of rebuilding an ever-growing history for every session.
+        boundaries = point_in_time_adjustment_boundaries(dates, actions, instrument, coverage_basis=coverage_basis)
+        technical_frames: dict[int, pl.DataFrame | None] = {}
+        row_positions: dict[int, dict[date, int]] = {}
+        closes: dict[int, dict[date, float]] = {}
+
+        def regime_start(index: int) -> int:
+            return boundaries[bisect_right(boundaries, index) - 1]
+
+        def legacy_technical(anchor: date) -> pl.DataFrame:
             history = prices.filter(pl.col("date") <= pl.lit(anchor))
-            adjusted_history = with_price_adjustment(
+            adjusted = with_price_adjustment(
                 history,
                 actions,
                 coverage=source_proofs,
                 as_of=anchor,
                 coverage_basis=coverage_basis,
             )
+            return self.feature_pipeline.compute_technical(
+                adjusted.select("ticker", "date", "open", "high", "low", "close", "volume"),
+                include_target=False,
+            ).tail(1)
+
+        def technical_for(index: int) -> pl.DataFrame:
+            start = regime_start(index)
+            if start not in technical_frames:
+                cutoff = dates[boundaries[bisect_right(boundaries, index)] - 1]
+                history = prices.filter(pl.col("date") <= pl.lit(cutoff))
+                try:
+                    adjusted = with_price_adjustment(
+                        history,
+                        actions,
+                        coverage=source_proofs,
+                        as_of=cutoff,
+                        coverage_basis=coverage_basis,
+                    )
+                    full = self.feature_pipeline.compute_technical(
+                        adjusted.select("ticker", "date", "open", "high", "low", "close", "volume"),
+                        include_target=False,
+                    )
+                except AvailabilityContractError:
+                    # Coverage can expire or become conflicting inside an
+                    # interval; rebuild those anchors one by one so their
+                    # availability decisions stay exactly as before.
+                    technical_frames[start] = None
+                else:
+                    technical_frames[start] = full
+                    positions = {day: position for position, day in enumerate(full["date"].to_list())}
+                    row_positions[start] = positions
+                    closes[start] = dict(zip(full["date"].to_list(), full["close"].to_list(), strict=True))
+            frame = technical_frames[start]
+            position = row_positions.get(start, {}).get(dates[index])
+            if frame is None or position is None:
+                return legacy_technical(dates[index])
+            return frame.slice(position, 1)
+
+        def proof_for(anchor: date) -> tuple[CoverageProof, int | None]:
             covering = [proof for proof in instrument_proofs if proof.coverage_start <= min(dates) and proof.coverage_end >= anchor]
-            age: int | None = None
-            proof: CoverageProof
             if coverage_basis == "source_clock":
                 visible_strict = [
                     proof
@@ -478,16 +549,39 @@ class FeatureEngineer:
                 if len(visible_strict) != 1:
                     raise AvailabilityContractError("point-in-time action coverage proof is ambiguous")
                 proof = visible_strict[0]
-                age = (anchor - validate_action_coverage_for_decision(proof, instrument, anchor)).days
+                return proof, (anchor - validate_action_coverage_for_decision(proof, instrument, anchor)).days
+            visible_weak = [proof for proof in covering if proof.coverage_basis == coverage_basis]
+            if len(visible_weak) != 1:
+                raise AvailabilityContractError("vendor event coverage proof is ambiguous or does not reach the window")
+            return visible_weak[0], None
+
+        def next_return_for(index: int) -> tuple[float | None, date | None]:
+            if index + 1 >= len(dates):
+                return None, None
+            anchor, next_day = dates[index], dates[index + 1]
+            regime_closes = closes.get(regime_start(index + 1))
+            if regime_closes is not None and anchor in regime_closes and next_day in regime_closes:
+                previous_close, next_close = regime_closes[anchor], regime_closes[next_day]
             else:
-                visible_weak = [proof for proof in covering if proof.coverage_basis == coverage_basis]
-                if len(visible_weak) != 1:
-                    raise AvailabilityContractError("vendor event coverage proof is ambiguous or does not reach the window")
-                proof = visible_weak[0]
-            technical = self.feature_pipeline.compute_technical(
-                adjusted_history.select("ticker", "date", "open", "high", "low", "close", "volume"),
-                include_target=False,
-            ).tail(1)
+                pair = prices.filter(pl.col("date").is_in([anchor, next_day]))
+                adjusted_pair = with_price_adjustment(
+                    pair,
+                    actions,
+                    coverage=source_proofs,
+                    as_of=next_day,
+                    coverage_basis=coverage_basis,
+                ).sort("date")
+                if adjusted_pair.height != 2:
+                    return None, None
+                previous_close, next_close = adjusted_pair["close"].to_list()
+            if previous_close is not None and next_close is not None and previous_close != 0:
+                return float(next_close / previous_close - 1.0), next_day
+            return None, None
+
+        result_rows: list[pl.DataFrame] = []
+        for index, anchor in enumerate(dates):
+            technical = technical_for(index)
+            proof, age = proof_for(anchor)
             values: dict[str, object] = {
                 "market": instrument.market,
                 "mic": instrument.mic,
@@ -501,44 +595,9 @@ class FeatureEngineer:
                 **action_coverage_feature_fields(proof),
             }
             if compute_target:
-                next_return: float | None = None
-                label_available_date: date | None = None
-                if index + 1 < len(dates):
-                    next_day = dates[index + 1]
-                    pair = prices.filter(pl.col("date").is_in([anchor, next_day]))
-                    adjusted_pair = with_price_adjustment(
-                        pair,
-                        actions,
-                        coverage=source_proofs,
-                        as_of=next_day,
-                        coverage_basis=coverage_basis,
-                    ).sort("date")
-                    if adjusted_pair.height == 2:
-                        previous_close, next_close = adjusted_pair["close"].to_list()
-                        if previous_close is not None and next_close is not None and previous_close != 0:
-                            next_return = float(next_close / previous_close - 1.0)
-                            label_available_date = next_day
+                next_return, label_available_date = next_return_for(index)
                 values["next_day_return"] = next_return
                 values["label_available_date"] = label_available_date
-            metadata_dtypes: dict[str, Any] = {
-                "identity_schema_version": pl.Int8,
-                "feature_schema_version": pl.Int8,
-                "price_adjustment_version": pl.String,
-                "availability_schema_version": pl.Int8,
-                "action_coverage": pl.Int8,
-                "action_source_age_days": pl.Int32,
-                "action_coverage_market": pl.String,
-                "action_coverage_mic": pl.String,
-                "action_coverage_symbol": pl.String,
-                "action_coverage_source": pl.String,
-                "action_coverage_start": pl.Date,
-                "action_coverage_end": pl.Date,
-                "action_source_available_at": pl.Datetime("us", "UTC"),
-                "action_source_valid_until": pl.Datetime("us", "UTC"),
-                "action_coverage_status": pl.String,
-                "action_coverage_schema_version": pl.Int8,
-                "action_coverage_basis": pl.String,
-            }
             result_rows.append(technical.with_columns([pl.lit(value, dtype=metadata_dtypes.get(name)).alias(name) for name, value in values.items()]))
         return pl.concat(result_rows, how="vertical_relaxed") if result_rows else pl.DataFrame()
 

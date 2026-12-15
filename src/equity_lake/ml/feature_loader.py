@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
 import structlog
 
 from equity_lake.core.availability import (  # pyright: ignore[reportMissingImports] -- source import verified by uv
@@ -85,6 +86,15 @@ class FeatureLoader:
         frame is never reinterpreted. Under the default strict ``source_clock``
         basis the weak validator below is unreachable and weak rows refuse exactly
         as before (ADR-0034 decision 2).
+
+        Gate ownership: the checks below call the canonical shared contracts in
+        ``core.availability`` / ``core.instruments``, the same validators the Gold
+        writer uses. ``validation.ValidationPipeline`` is deliberately not reused:
+        it applies ingestion schema, profiling and null-threshold rules that would
+        change which feature rows are accepted (for example sparse/pending label
+        columns), and it does not check the ADR-0032 coverage basis or qualified
+        source clock. Reusing it would also add an ml -> validation layer edge
+        without strengthening this read contract.
         """
         symbol = ticker if isinstance(ticker, str) else ticker.symbol
         features_dir = self.features_dir()
@@ -97,16 +107,21 @@ class FeatureLoader:
             table = DeltaTable(str(features_dir))
             columns = {field.name for field in table.schema().fields}
             symbol_column = "ticker" if "ticker" in columns else "symbol"
-            # Push down only the date range. Label finalization rewrites matched
-            # files through delta-rs, which stores string columns as Arrow
-            # string_view; pyarrow has no string_view comparison kernels, so a
-            # pushed-down symbol filter raises ArrowNotImplementedError on such
-            # a table (pyarrow 21/22). The exact symbol scope is applied below.
+            # Date always pushes down. A string equality can also prune a
+            # non-drifted table; label finalization rewrites matched files with
+            # Arrow string_view, which has no comparison kernels, so fall back
+            # to the date-only scan on ArrowNotImplementedError (ADR-0023). The
+            # exact symbol scope is re-applied below either way.
             filters: list[tuple[str, str, object]] = [
                 ("date", ">=", start_date),
                 ("date", "<=", end_date),
             ]
-            raw = pl.DataFrame(table.to_pyarrow_table(filters=filters))
+            if symbol_column in columns:
+                filters.append((symbol_column, "=", symbol))
+            try:
+                raw = pl.DataFrame(table.to_pyarrow_table(filters=filters))
+            except pa.ArrowNotImplementedError:
+                raw = pl.DataFrame(table.to_pyarrow_table(filters=filters[:2]))
             if symbol_column in raw.columns:
                 raw = raw.filter(pl.col(symbol_column) == symbol)
         else:
@@ -185,12 +200,15 @@ class FeatureLoader:
                 f"Gold feature rows carry action-coverage basis {mismatched} but this read requested {self.coverage_basis!r}; "
                 "one read admits one basis, so a mixed or mismatched basis is refused (ADR-0032 decision 4)"
             )
+        # One row projection for the single basis admitted by this read; the
+        # validator is the shared core gate, not a duplicated local check.
+        rows = frame.to_dicts()
         try:
             if self.coverage_basis == "vendor_events_no_clock":
-                for row in frame.to_dicts():
+                for row in rows:
                     validate_weak_feature_action_coverage(row)
             else:
-                for row in frame.to_dicts():
+                for row in rows:
                     validate_feature_action_coverage(row)
         except AvailabilityContractError as exc:
             raise AvailabilityContractError(f"Gold feature rows have unavailable action-coverage provenance: {exc}") from exc

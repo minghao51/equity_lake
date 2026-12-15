@@ -137,6 +137,90 @@ class NewsDataSchema(PointblankSchema):
         )
 
 
+class AnalystRatingsSchema(PointblankSchema):
+    """Value-level gate for analyst consensus rows written to direct silver.
+
+    Finnhub's consensus is the weighted mean of five rating buckets, so its
+    supported range is ``[-2, 2]``; price targets and analyst counts cannot be
+    negative, and a target range cannot invert. Null targets are legitimate:
+    sparse optional columns are value-checked only where a value is present,
+    including when the write boundary validates the unprojected frame.
+    """
+
+    def _build_validation(self, df: pl.DataFrame) -> Any:
+        v = pb.Validate(data=df, label="Analyst ratings schema").col_vals_not_null(columns="ticker").col_vals_not_null(columns="date")
+        for column in ("strong_buy", "buy", "hold", "sell", "strong_sell", "price_target_count"):
+            if column in df.columns:
+                v = v.col_vals_ge(columns=column, value=0)
+        if "consensus_score" in df.columns:
+            v = v.col_vals_between(columns="consensus_score", left=-2, right=2)
+        for column in ("price_target_mean", "price_target_median", "price_target_high", "price_target_low"):
+            if column in df.columns:
+                v = v.col_vals_expr(
+                    expr=pl.col(column).is_null() | (pl.col(column) >= 0),
+                    brief=f"{column} must be null or non-negative",
+                )
+        if {"price_target_high", "price_target_low"}.issubset(df.columns):
+            v = v.col_vals_expr(
+                expr=pl.col("price_target_high").is_null()
+                | pl.col("price_target_low").is_null()
+                | (pl.col("price_target_high") >= pl.col("price_target_low")),
+                brief="price_target_high must not be below price_target_low",
+            )
+        return v.rows_distinct(columns_subset=["ticker", "date"])
+
+
+class SECFinancialsSchema(PointblankSchema):
+    """Value-level gate for structured SEC XBRL rows written to direct silver.
+
+    Losses and negative ratios are valid, so only non-finite numerics and
+    impossible balances (negative assets, revenue or share count) are refused.
+    Missing XBRL concepts are legitimate nulls; a present value is still checked
+    when the write boundary validates the unprojected frame.
+    """
+
+    _NUMERIC_COLUMNS = (
+        "revenue",
+        "net_income",
+        "operating_income",
+        "total_assets",
+        "total_liabilities",
+        "stockholders_equity",
+        "total_debt",
+        "cash_and_equivalents",
+        "operating_cash_flow",
+        "capex",
+        "shares_outstanding",
+        "eps",
+        "roe",
+        "roa",
+        "debt_to_equity",
+        "net_margin",
+        "operating_margin",
+    )
+
+    def _build_validation(self, df: pl.DataFrame) -> Any:
+        v = (
+            pb.Validate(data=df, label="SEC financials schema")
+            .col_vals_not_null(columns="ticker")
+            .col_vals_not_null(columns="date")
+            .col_vals_not_null(columns="filing_type")
+        )
+        for column in self._NUMERIC_COLUMNS:
+            if column in df.columns:
+                v = v.col_vals_expr(
+                    expr=pl.col(column).is_null() | pl.col(column).cast(pl.Float64).is_finite(),
+                    brief=f"{column} must be null or a finite number",
+                )
+        for column in ("revenue", "total_assets", "shares_outstanding"):
+            if column in df.columns:
+                v = v.col_vals_expr(
+                    expr=pl.col(column).is_null() | (pl.col(column) >= 0),
+                    brief=f"{column} must be null or non-negative",
+                )
+        return v.rows_distinct(columns_subset=["ticker", "date", "filing_type"])
+
+
 class ArticleDataSchema(PointblankSchema):
     """Schema for unstructured article rows (bronze raw + silver article pairs).
 
@@ -370,6 +454,8 @@ SCHEMA_REGISTRY: dict[str, type[PointblankSchema]] = {
     "news": NewsDataSchema,
     "social": SocialSentimentSchema,
     "article": ArticleDataSchema,
+    "analyst_ratings": AnalystRatingsSchema,
+    "sec_financials": SECFinancialsSchema,
     "corporate_action": CorporateActionSchema,
     "corporate_action_coverage": CorporateActionCoverageSchema,
     "text_documents": TextDocumentsSchema,

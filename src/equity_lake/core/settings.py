@@ -6,11 +6,13 @@ Reads from environment variables (``EQUITY_*``), ``.env``, and
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -20,14 +22,61 @@ from pydantic_settings import (
 
 from equity_lake.core.paths import CONFIG_DIR, OPTIONAL_ENRICHMENT_MARKETS, PRICE_MARKETS, SHORT_TO_LONG
 
+_ENV_PREFIX = "EQUITY_"
+_ENV_NESTED_DELIMITER = "__"
+
+
+def _unwrap_annotation(annotation: Any) -> Any:
+    """Strip ``Annotated`` and the None arm of an optional field annotation."""
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if get_origin(annotation) in (Union, UnionType):
+        args = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(args) == 1:
+            annotation = args[0]
+    return annotation
+
+
+def _known_env_path(settings_cls: type[BaseModel], env_name: str) -> bool:
+    """Check that ``EQUITY_<GROUP>__<FIELD>[__<DICT KEY>]`` maps to a declared field.
+
+    ``extra="forbid"`` (on Settings and on the nested models) cannot catch
+    these overrides: pydantic-settings only builds env overrides for declared
+    fields, so an undeclared nested name never reaches a nested model.
+    Dynamic dict fields (e.g. ``sources.rpm_overrides``) own their remaining
+    path segments.
+    """
+    parts = env_name[len(_ENV_PREFIX) :].split(_ENV_NESTED_DELIMITER)
+    field = settings_cls.model_fields.get(parts[0].lower())
+    if field is None:
+        return False
+
+    annotation: Any = field.annotation
+    for part in parts[1:]:
+        annotation = _unwrap_annotation(annotation)
+        origin = get_origin(annotation)
+        if origin is dict or (isinstance(annotation, type) and issubclass(annotation, dict)):
+            return True
+        if not (isinstance(annotation, type) and issubclass(annotation, BaseModel)):
+            return False
+        field = next((f for name, f in annotation.model_fields.items() if name.lower() == part.lower()), None)
+        if field is None:
+            return False
+        annotation = field.annotation
+    return True
+
 
 class ProjectSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = "equity-lake"
     version: str = "0.1.0"
     environment: Literal["development", "production", "testing"] = "development"
 
 
 class IngestionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     default_markets: list[str] = Field(default_factory=lambda: ["us_equity", "cn_ashare", "hk_sg_equity"])
     ticker_config_path: str = "config/tickers.yaml"
     retry_attempts: int = 3
@@ -59,6 +108,8 @@ class IngestionSettings(BaseModel):
 
 
 class ScheduleSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     cron: str = "0 1 * * 1-5"
     timezone: str = "UTC"
@@ -74,6 +125,8 @@ class ScheduleSettings(BaseModel):
 
 
 class DashboardSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     output_dir: str = "site"
     data_file: str = "dashboard-data.json"
@@ -86,6 +139,8 @@ class MonitoringSettings(BaseModel):
 
     Overridable via ``EQUITY_MONITORING__*`` env vars or ``config/settings.yaml``.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     max_age_days: int = 2
     null_threshold_pct: float = 5.0
@@ -114,11 +169,15 @@ class AlertingSettings(BaseModel):
     When ``webhook_url`` is unset, alerts go to the console only.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     webhook_url: str | None = Field(default=None, description="Optional webhook URL; alerts are POSTed as JSON in addition to the console.")
 
 
 class S3SyncSettings(BaseModel):
     """Subprocess limits for the S3 historical sync (``equity data sync``)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     timeout_seconds: int = Field(
         default=600,
@@ -136,6 +195,8 @@ class SourcesSettings(BaseModel):
     ``akshare``, ...) and wins over the default. Keys without an entry fall
     back to ``default_rpm``; when both are unset, no throttling happens.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     default_rpm: int | None = Field(
         default=None,
@@ -158,6 +219,8 @@ class FeaturesSettings(BaseModel):
     schema is unchanged unless an operator asks for the text block.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     enable_text_features: bool = Field(
         default=False,
         description="Add the as-of deterministic text features (text_*) to the enriched feature frame.",
@@ -174,10 +237,23 @@ class ConsoleSettings(BaseModel):
     ``unavailable`` (they never guess a location), so no private read is attempted.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     private_dir: Path | None = Field(
         default=None,
         description="Directory holding the console's marks.json / statement.csv; unset disables the private panels.",
     )
+
+    @field_validator("private_dir", mode="before")
+    @classmethod
+    def _empty_private_dir_is_unset(cls, value: Any) -> Any:
+        """Treat an empty env/template value as unset, never as ``Path('.')``.
+
+        An explicit path (including '.') passes through unchanged.
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class Settings(BaseSettings):
@@ -193,12 +269,31 @@ class Settings(BaseSettings):
     features: FeaturesSettings = Field(default_factory=FeaturesSettings)
 
     model_config = SettingsConfigDict(
-        env_prefix="EQUITY_",
-        env_nested_delimiter="__",
+        env_prefix=_ENV_PREFIX,
+        env_nested_delimiter=_ENV_NESTED_DELIMITER,
         yaml_file=str(CONFIG_DIR / "settings.yaml"),
         extra="forbid",
         validate_assignment=True,
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unknown_env_overrides(cls, values: Any) -> Any:
+        """Fail at load time on mistyped nested env overrides (ADR-0004).
+
+        Only the ``EQUITY_<GROUP>__*`` namespace belongs to Settings; raw
+        ``EQUITY_*`` names read with ``os.getenv`` at client seams (e.g.
+        ``EQUITY_OPPORTUNITY_WEBHOOK_URL``) are deliberately out of scope.
+        """
+        for env_name in os.environ:
+            if not env_name.upper().startswith(_ENV_PREFIX) or _ENV_NESTED_DELIMITER not in env_name:
+                continue
+            if not _known_env_path(cls, env_name):
+                raise ValueError(
+                    f"Unknown environment variable {env_name!r}: no matching Settings field. "
+                    "Use a declared EQUITY_<GROUP>__<FIELD> name from Settings / .env.example."
+                )
+        return values
 
     @classmethod
     def settings_customise_sources(
@@ -228,8 +323,8 @@ def load_settings(config_path: str | None = None) -> Settings:
 
     class _CustomSettings(Settings):
         model_config = SettingsConfigDict(
-            env_prefix="EQUITY_",
-            env_nested_delimiter="__",
+            env_prefix=_ENV_PREFIX,
+            env_nested_delimiter=_ENV_NESTED_DELIMITER,
             yaml_file=config_path,
             extra="forbid",
         )

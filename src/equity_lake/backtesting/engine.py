@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from bisect import bisect_right
 from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
@@ -10,7 +11,13 @@ from typing import Any, Literal, cast
 import polars as pl
 import structlog
 
-from equity_lake.backtesting.data_loader import _PIT_ACTION_CONTEXT, _PIT_RAW_COLUMNS, BacktestDataLoader, resolve_adjustment_method
+from equity_lake.backtesting.data_loader import (
+    _PIT_ACTION_CONTEXT,
+    _PIT_RAW_COLUMNS,
+    BacktestDataLoader,
+    point_in_time_adjustment_boundaries,
+    resolve_adjustment_method,
+)
 from equity_lake.backtesting.metrics import DEFAULT_RISK_FREE_RATE, equity_curve_metrics
 from equity_lake.backtesting.result import BacktestResult
 from equity_lake.backtesting.strategy.base import BaseStrategy
@@ -403,6 +410,52 @@ class VectorBacktestEngine:
         excluded = 0
         decision_dates = raw.filter((pl.col("date") >= self.start_date) & (pl.col("date") <= self.end_date))["date"].unique().sort().to_list()
 
+        # Each strategy still sees only dates <= its decision session, but the
+        # adjusted prices they read are identical between observable split
+        # events. Build one adjusted frame per interval per instrument and slice
+        # it at the cutoff instead of re-adjusting the growing history.
+        key_dates: dict[tuple[str, str, str], list[date]] = {}
+        key_positions: dict[tuple[str, str, str], dict[date, int]] = {}
+        boundaries_by_key: dict[tuple[str, str, str], list[int]] = {}
+        for key, history in histories.items():
+            available = set(history["date"].to_list())
+            key_dates[key] = [day for day in decision_dates if day in available]
+            key_positions[key] = {day: position for position, day in enumerate(key_dates[key])}
+            actions, _, _ = action_contexts[key]
+            boundaries_by_key[key] = point_in_time_adjustment_boundaries(
+                key_dates[key],
+                actions,
+                InstrumentKey(market=key[0], mic=key[1], symbol=key[2]),
+                coverage_basis=self.coverage_basis,
+            )
+        adjusted_frames: dict[tuple[tuple[str, str, str], int], pl.DataFrame | None] = {}
+
+        def adjusted_for(
+            key: tuple[str, str, str],
+            decision_date: date,
+            *,
+            positions: dict[tuple[str, str, str], dict[date, int]] = key_positions,
+            days_by_key: dict[tuple[str, str, str], list[date]] = key_dates,
+            boundaries: dict[tuple[str, str, str], list[int]] = boundaries_by_key,
+            frames: dict[tuple[tuple[str, str, str], int], pl.DataFrame | None] = adjusted_frames,
+        ) -> pl.DataFrame | None:
+            key_boundaries = boundaries[key]
+            index = positions[key][decision_date]
+            right = bisect_right(key_boundaries, index)
+            start = key_boundaries[right - 1]
+            cache_key = (key, start)
+            if cache_key not in frames:
+                cutoff = days_by_key[key][key_boundaries[right] - 1]
+                window = histories[key].filter(pl.col("date") <= pl.lit(cutoff))
+                actions, coverage, _ = action_contexts[key]
+                try:
+                    bulk = with_price_adjustment(window, actions, coverage=coverage, as_of=cutoff, coverage_basis=self.coverage_basis)
+                except AvailabilityContractError:
+                    frames[cache_key] = None
+                else:
+                    frames[cache_key] = bulk
+            return frames[cache_key]
+
         for decision_date in decision_dates:
             window_parts: list[pl.DataFrame] = []
             snapshots: dict[tuple[str, str, str], pl.DataFrame] = {}
@@ -426,7 +479,12 @@ class VectorBacktestEngine:
                             pl.lit(verified_metadata["action_coverage_basis"]).alias("action_coverage_basis"),
                         )
                     else:
-                        adjusted = with_price_adjustment(window, actions, coverage=coverage, as_of=decision_date, coverage_basis=self.coverage_basis)
+                        bulk_frame = adjusted_for(key, decision_date)
+                        adjusted = (
+                            bulk_frame.filter(pl.col("date") <= pl.lit(decision_date))
+                            if bulk_frame is not None
+                            else with_price_adjustment(window, actions, coverage=coverage, as_of=decision_date, coverage_basis=self.coverage_basis)
+                        )
                 except AvailabilityContractError as exc:
                     excluded += 1
                     logger.warning(

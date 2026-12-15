@@ -24,7 +24,7 @@ import csv
 import io
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -43,7 +43,7 @@ from equity_lake.portfolio.models import (
     instrument_label,
     redacted_validation_message,
 )
-from equity_lake.portfolio.projections import LedgerProjection
+from equity_lake.portfolio.projections import PROJECTION_DECIMAL_PRECISION, LedgerProjection
 
 STATEMENT_COLUMNS: Final[tuple[str, ...]] = (
     "account",
@@ -68,6 +68,18 @@ REASON_OMITTED_HOLDING: Final[str] = "the statement omits an open ledger holding
 REASON_SNAPSHOT: Final[str] = "the statement snapshot instant differs from the requested --as-of, so no line is compared"
 
 _ZERO: Final[Decimal] = Decimal("0")
+
+
+def _subtract_and_compare(statement_value: Decimal, ledger_value: Decimal, tolerance: Decimal) -> tuple[Decimal, bool]:
+    """Unrounded delta and inclusive comparison under one explicit local context.
+
+    ADR-0026 decisions 3 and 6: neither the arithmetic nor the comparison may depend
+    on a caller's process-global Decimal precision.
+    """
+    with localcontext(Context(prec=PROJECTION_DECIMAL_PRECISION)) as context:
+        delta = context.subtract(statement_value, ledger_value)
+        matched = context.compare(context.copy_abs(delta), tolerance) <= 0
+        return delta, matched
 
 
 class StatementError(PortfolioLedgerError):
@@ -404,8 +416,7 @@ def _quantity_line(
             state=ReconcileState.UNAVAILABLE,
             reason=unavailable_reason,
         )
-    delta = statement_value - ledger_value
-    matched = abs(delta) <= QUANTITY_TOLERANCE
+    delta, matched = _subtract_and_compare(statement_value, ledger_value, QUANTITY_TOLERANCE)
     return ReconcileLine(
         line_type=ReconcileLineType.QUANTITY,
         instrument=instrument,
@@ -441,8 +452,7 @@ def _cash_line(statement_value: Decimal | None, ledger_value: Decimal, *, unavai
             state=ReconcileState.UNAVAILABLE,
             reason=unavailable_reason,
         )
-    delta = statement_value - ledger_value
-    matched = abs(delta) <= CASH_TOLERANCE
+    delta, matched = _subtract_and_compare(statement_value, ledger_value, CASH_TOLERANCE)
     return ReconcileLine(
         line_type=ReconcileLineType.CASH,
         instrument=None,

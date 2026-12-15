@@ -120,14 +120,26 @@ class FeaturePipeline:
             requested = requested + self.TARGET_FEATURES
         execution_inputs: dict[str, Any] = {"price_data": ensure_polars(price_data)}
 
+        indicator_request = [name for name in requested if name not in _RAW_PASSTHROUGH_NODES]
+        # One driver execution computes ``validated_ohlcv`` once and memoizes it
+        # for every indicator that consumes it. Two separate executions with the
+        # same inputs repeated the Silver validation and every shared node.
+        result = self._driver.execute(["validated_ohlcv", *indicator_request], inputs=execution_inputs)
+        result = result if isinstance(result, pl.DataFrame) else pl.DataFrame(result)
+        # With a single output the Polars adapter flattens the validated frame;
+        # with several outputs each node becomes a column, so the DataFrame node
+        # arrives as a struct that must be unnested before alignment.
+        if indicator_request:
+            base = result["validated_ohlcv"].struct.unnest()
+            indicator_columns = {name: result[name] for name in indicator_request}
+        else:
+            base = result
+            indicator_columns = {}
         # F02 row alignment: ``validated_ohlcv`` (sorted by (ticker, date),
         # deterministically deduplicated) is the single row-order authority for
         # the emitted frame. Identity and price columns come from it directly;
         # indicator nodes all derive from it, so every emitted column shares one
         # row order regardless of input ordering or duplicate identities.
-        base = self._driver.execute(["validated_ohlcv"], inputs=execution_inputs)
-        if not isinstance(base, pl.DataFrame):
-            base = pl.DataFrame(base)
         base_columns = {
             "ticker": base["ticker"],
             "date": base["date"],
@@ -137,13 +149,6 @@ class FeaturePipeline:
             "close": base["close"],
             "volume": base["volume"],
         }
-
-        indicator_request = [name for name in requested if name not in _RAW_PASSTHROUGH_NODES]
-        indicator_columns: dict[str, pl.Series] = {}
-        if indicator_request:
-            result = self._driver.execute(indicator_request, inputs=execution_inputs)
-            result = result if isinstance(result, pl.DataFrame) else pl.DataFrame(result)
-            indicator_columns = {name: result[name] for name in indicator_request}
 
         frame = pl.DataFrame({name: base_columns[name] if name in _RAW_PASSTHROUGH_NODES else indicator_columns[name] for name in requested})
         if "open_price" in frame.columns:

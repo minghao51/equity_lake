@@ -71,6 +71,17 @@ pipeline runs. The query service runs all named queries when `--query` is
 omitted. Sync expects a bucket root whose children follow the numbered
 medallion layout, not a single-market prefix.
 
+### Jupyter profile token
+
+The `jupyter` Compose service is opt-in (`docker compose --profile jupyter`) and
+publishes port `8888` on all interfaces with the repository and `data/` mounted
+read-write. It has no default token: the service command refuses to start unless
+`JUPYTER_TOKEN` is set to a non-empty value. Compose itself only parses the file
+with an empty default, so leaving the token unset does not block other services
+or profiles. Supply it through the secret manager (for example, keep it in
+`.env` and run `dotenvx run -- docker compose --profile jupyter up jupyter`);
+never commit a fixed or well-known token.
+
 ## Supported Pipeline Flags
 
 `equity pipeline` currently supports:
@@ -418,6 +429,14 @@ fails loudly at load time instead of being ignored. Common overrides include:
 - `EQUITY_DASHBOARD__TITLE`
 - `EQUITY_MONITORING__MAX_AGE_DAYS`
 - `EQUITY_MONITORING__NULL_THRESHOLD_PCT`
+- `EQUITY_ALERTING__WEBHOOK_URL` — optional `equity monitor` webhook; must be an
+  absolute `https://` URL
+- `EQUITY_OPPORTUNITY_WEBHOOK_URL` — live tracking delivery only; must be an
+  absolute `https://` URL
+
+Both webhook destinations are refused before any request is sent when they are
+`http://` or otherwise not absolute HTTPS URLs; alerts and private trading intent
+are never downgraded to cleartext.
 
 ## Data Layout
 
@@ -483,7 +502,9 @@ Default signal scans use the canonical private watchlist. A legacy
 ticker-only watchlist requires `--market`; pass `--mic` when its active source
 mapping is ambiguous. Tracking and scanning use stored data only and do not
 fetch or backfill on watchlist changes. `equity tracking scan --dry-run` does
-not read, infer, persist, or deliver.
+not read, infer, persist, or deliver. `equity tracking deliver --enable-live`
+reads `EQUITY_OPPORTUNITY_WEBHOOK_URL` and refuses a non-HTTPS destination
+before any send; without `--enable-live` no URL is read and no request is made.
 
 Backtesting:
 

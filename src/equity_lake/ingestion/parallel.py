@@ -118,7 +118,14 @@ def fetch_items_parallel(
     workers = min(max_workers, len(items))
     all_results: list[Any] = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_item = {executor.submit(_run_in_context, contextvars.copy_context(), work_func, item, trading_date): item for item in items}
+        future_to_item: dict[Future[Any], str] = {}
+        for index, item in enumerate(items):
+            # Space submissions (and therefore provider requests) exactly as
+            # the serial branch does; workers still overlap once launched.
+            if rate_limit_seconds > 0 and index > 0:
+                time.sleep(rate_limit_seconds)
+            future = executor.submit(_run_in_context, contextvars.copy_context(), work_func, item, trading_date)
+            future_to_item[future] = item
         for future in as_completed(future_to_item):
             item = future_to_item[future]
             try:

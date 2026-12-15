@@ -171,7 +171,9 @@ class DataProfiler:
             mean_b = _as_float(summary_b.get("distribution/mean"))
 
             if mean_b is not None and mean_b != 0.0 and mean_c is not None:
-                pct_change = abs(mean_c - mean_b) / mean_b
+                # Magnitude only: a signed denominator would suppress drift
+                # for negative baselines (macro deltas, sentiment scores).
+                pct_change = abs(mean_c - mean_b) / abs(mean_b)
                 if pct_change > threshold:
                     has_drift = True
                     drift_columns[col_name] = {
@@ -183,7 +185,7 @@ class DataProfiler:
             std_c = _as_float(summary_c.get("distribution/stddev"))
             std_b = _as_float(summary_b.get("distribution/stddev"))
             if std_b is not None and std_b != 0.0 and std_c is not None:
-                std_pct_change = abs(std_c - std_b) / std_b
+                std_pct_change = abs(std_c - std_b) / abs(std_b)
                 if std_pct_change > threshold:
                     has_drift = True
                     drift_columns.setdefault(col_name, {})["stddev_pct_change"] = float(std_pct_change)

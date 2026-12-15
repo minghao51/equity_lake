@@ -26,6 +26,20 @@ logger = structlog.get_logger()
 STOCKTWITS_API_URL = "https://api.stocktwits.com/api/2"
 
 
+def _safe_status_code(exc: BaseException) -> int | None:
+    """Return only an HTTP status code, never the provider's error message."""
+    for candidate in (exc, exc.__cause__):
+        if candidate is None:
+            continue
+        response = getattr(candidate, "response", None)
+        status_code = getattr(candidate, "status_code", None)
+        if status_code is None:
+            status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code <= 599:
+            return status_code
+    return None
+
+
 class StockTwitsFetcher(MarketDataFetcher):
     """Fetch symbol-specific message streams from StockTwits API.
 
@@ -81,7 +95,12 @@ class StockTwitsFetcher(MarketDataFetcher):
                 messages = self._fetch_symbol(ticker, trading_date)
                 all_messages.extend(messages)
             except Exception as exc:
-                logger.error("stocktwits_symbol_failed", ticker=ticker, error=str(exc))
+                logger.error(
+                    "stocktwits_symbol_failed",
+                    ticker=ticker,
+                    error_type=type(exc).__name__,
+                    status_code=_safe_status_code(exc),
+                )
 
         if not all_messages:
             logger.warning("No StockTwits messages fetched")

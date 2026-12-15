@@ -104,6 +104,50 @@ def _is_price_market_route(market: str) -> bool:
     return market in PRICE_MARKETS or _price_source_market(market) is not None
 
 
+def _has_observation_date(market: str) -> bool:
+    """True for routes where a row's ``date`` is the observation date of a T ingest.
+
+    Finnhub news and the price fetchers (KRX among them) deliberately request
+    through T+1 to catch late rows; those rows belong to a T+1 ingest, not the
+    T partition. Artifact routes are excluded: their ``date`` may denote a
+    window end or a decision date with different semantics.
+    """
+    return market in _NEWS_QUALITY_MARKETS or _is_price_market_route(market)
+
+
+def _drop_future_observation_dates(df: pl.DataFrame, market: str, trading_date: date) -> pl.DataFrame:
+    """Keep only rows dated on or before ``trading_date`` for observation routes.
+
+    Earlier dates are kept: range backfills legitimately write multi-day frames.
+    This is the single write-boundary filter for every provider that requests a
+    T+1 day (CORR-1), so a T ingest cannot persist a T+1-labelled row. String
+    dates are parsed first; a non-null value that cannot be parsed fails closed
+    rather than becoming a null that would survive the filter. Existing null
+    dates stay null and are kept. Any other dtype is refused rather than skipped.
+    """
+    if "date" not in df.columns:
+        return df
+    dtype = df.schema["date"]
+    if dtype == pl.Utf8 or dtype == pl.Categorical:
+        parsed_date = pl.col("date").cast(pl.Utf8).str.to_date(strict=False)
+        unparseable = df.select((pl.col("date").is_not_null() & parsed_date.is_null()).sum()).item()
+        if unparseable:
+            raise ValueError(f"Unparseable observation date strings for market {market!r}: {unparseable} row(s); refusing T+1 write-boundary filter")
+        df = df.with_columns(parsed_date.alias("date"))
+        dtype = df.schema["date"]
+    if dtype == pl.Date:
+        future = pl.col("date") > trading_date
+    elif isinstance(dtype, pl.Datetime):
+        future = pl.col("date").dt.date() > trading_date
+    else:
+        raise ValueError(f"Unsupported observation date dtype {dtype!r} for market {market!r}: cannot apply the T+1 write filter")
+    future = future.fill_null(False)
+    dropped = df.filter(future).height
+    if dropped:
+        logger.warning("future_dated_rows_dropped", market=market, trading_date=str(trading_date), rows=dropped)
+    return df.filter(~future)
+
+
 def _is_corporate_actions(market: str) -> bool:
     """True for the corporate-actions event dataset (root or per-market path)."""
     return market in {"corporate_actions", "01_bronze/corporate_actions", "02_silver/corporate_actions"} or market.startswith(
@@ -116,10 +160,9 @@ def _is_corporate_action_coverage(market: str) -> bool:
     return market == "corporate_action_coverage" or market.startswith("02_silver/corporate_action_coverage/")
 
 
-# Datasets with no cheap pointblank schema: article-type tables are enforced at
-# the silver merge path (ingestion/bronze_silver.py), the rest rely on the
-# column-presence `validate_schema` contract only.
-_UNTYPED_QUALITY_MARKETS = frozenset(
+# Article-family tables carry the registered ``article`` pointblank schema;
+# structured source tables carry their own registered schemas (VALID-3).
+_ARTICLE_QUALITY_MARKETS = frozenset(
     {
         "01_bronze/raw_articles",
         "rss_news",
@@ -129,14 +172,72 @@ _UNTYPED_QUALITY_MARKETS = frozenset(
         "sec_filings_fulltext",
         "02_silver/processed_articles",
         "02_silver/sec_extractions",
-        "us_analyst_ratings",
-        "02_silver/analyst_ratings",
-        "us_sec_financials",
-        "02_silver/sec_financials",
-        "03_gold/features",
-        "04_platinum/predictions",
     }
 )
+_ANALYST_RATING_QUALITY_MARKETS = frozenset({"us_analyst_ratings", "02_silver/analyst_ratings"})
+_SEC_FINANCIAL_QUALITY_MARKETS = frozenset({"us_sec_financials", "02_silver/sec_financials"})
+
+# Explicit, tested bypass contract (VALID-3): these are auxiliary research
+# artifacts, not cataloged market-data tables. Each has its own versioned
+# boundary contract — canonical identity/availability proofs for features and
+# forecast provenance for predictions — and ``validate_schema`` still applies.
+# No other route may silently skip a registered pointblank schema: an unknown
+# route falls through to "price" and is refused unless it is price-shaped.
+_ARTIFACT_QUALITY_BYPASS = frozenset({"03_gold/features", "04_platinum/predictions"})
+
+# The shared pipeline's generic >50%-null rule is wrong for vendor-optional
+# columns: Finnhub may omit every price target, and an XBRL concept need not
+# exist for a given form. Sparse optional columns are omitted from the pipeline
+# *projection* (and therefore from its null rule), but the registered pointblank
+# schema is also run on the original frame so a present value is always checked.
+# Identity/required columns are never omitted.
+_SPARSE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
+    "analyst_ratings": frozenset(
+        {
+            "period",
+            "consensus_label",
+            "price_target_mean",
+            "price_target_median",
+            "price_target_high",
+            "price_target_low",
+            "price_target_count",
+            "fetched_at",
+        }
+    ),
+    "sec_financials": frozenset(
+        {
+            "fiscal_year",
+            "fiscal_period",
+            "revenue",
+            "net_income",
+            "operating_income",
+            "total_assets",
+            "total_liabilities",
+            "stockholders_equity",
+            "total_debt",
+            "cash_and_equivalents",
+            "operating_cash_flow",
+            "capex",
+            "shares_outstanding",
+            "eps",
+            "roe",
+            "roa",
+            "debt_to_equity",
+            "net_margin",
+            "operating_margin",
+            "fetched_at",
+        }
+    ),
+}
+
+
+def _quality_projection(df: pl.DataFrame, data_type: str) -> pl.DataFrame:
+    """Omit sparsely-populated optional columns from the pipeline projection."""
+    optional = _SPARSE_OPTIONAL_COLUMNS.get(data_type)
+    if not optional:
+        return df
+    sparse = [column for column in optional if column in df.columns and df[column].null_count() / df.height > 0.5]
+    return df.drop(sparse) if sparse else df
 
 
 def _quality_data_type(market: str) -> str | None:
@@ -151,6 +252,14 @@ def _quality_data_type(market: str) -> str | None:
         return "social"
     if market in _MACRO_QUALITY_MARKETS:
         return "macro"
+    if market in _ARTICLE_QUALITY_MARKETS:
+        return "article"
+    if market in _ANALYST_RATING_QUALITY_MARKETS:
+        return "analyst_ratings"
+    if market in _SEC_FINANCIAL_QUALITY_MARKETS:
+        return "sec_financials"
+    if market in _ARTIFACT_QUALITY_BYPASS:
+        return None
     if _is_corporate_action_coverage(market):
         return "corporate_action_coverage"
     if _is_corporate_actions(market):
@@ -159,8 +268,6 @@ def _quality_data_type(market: str) -> str | None:
         return "text_documents"
     if market == TEXT_FEATURES_TABLE:
         return "text_features"
-    if market in _UNTYPED_QUALITY_MARKETS:
-        return None
     return "price"
 
 
@@ -193,6 +300,9 @@ def upsert_dataset(
             no implicit fallback between roots.
     """
     df_polars = ensure_polars(df)
+
+    if _has_observation_date(market):
+        df_polars = _drop_future_observation_dates(df_polars, market, trading_date)
 
     if _is_corporate_actions(market) and "source_available_at" not in df_polars.columns:
         df_polars = df_polars.with_columns(pl.lit(None, dtype=CORPORATE_ACTION_SCHEMA["source_available_at"]).alias("source_available_at"))
@@ -245,8 +355,25 @@ def upsert_dataset(
         if data_type is not None:
             from equity_lake.validation.pipeline import ValidationPipeline
 
+            if _SPARSE_OPTIONAL_COLUMNS.get(data_type):
+                # Pointblank only checks columns it can see, so the projection
+                # that relaxes the >50%-null rule must not be the only gate:
+                # validate the unprojected frame too, or a lone non-null value
+                # in a sparse vendor column could bypass its value contract.
+                from equity_lake.validation.schemas import SCHEMA_REGISTRY
+
+                try:
+                    SCHEMA_REGISTRY[data_type]().validate(df_polars)
+                except Exception as exc:
+                    logger.error("Quality validation failed", market=market, errors=[str(exc)])
+                    return False
+
             vp = ValidationPipeline()
-            result = vp.validate(df_polars, data_type=data_type, name=f"{market}_{trading_date}")
+            result = vp.validate(
+                _quality_projection(df_polars, data_type),
+                data_type=data_type,
+                name=f"{market}_{trading_date}",
+            )
             if not result.success:
                 logger.error("Quality validation failed", market=market, errors=result.errors)
                 return False

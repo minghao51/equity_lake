@@ -6,8 +6,10 @@ It is now configurable via ``EQUITY_S3_SYNC__TIMEOUT_SECONDS`` (nested
 """
 
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from inspect import unwrap
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -43,22 +45,24 @@ class TestS3SyncTimeout:
     def test_sync_waits_for_configured_timeout(self) -> None:
         syncer = _syncer(timeout_seconds=42)
         process = MagicMock()
-        process.stdout = iter([])  # no output lines
-        process.wait.side_effect = subprocess.TimeoutExpired(cmd="s5cmd", timeout=42)
+        process.communicate.side_effect = subprocess.TimeoutExpired(cmd="s5cmd", timeout=42)
 
-        # Bypass tenacity retries so the test stays fast; assert the first
-        # wait() call received the configured timeout, not a hard-coded 600.
-        unwrapped = S3Syncer.sync_with_s5cmd.__wrapped__
+        # Bypass tenacity retries so the test stays fast; assert communicate()
+        # received the configured timeout, not a hard-coded 600.
+        unwrapped = cast("Callable[[S3Syncer], bool]", unwrap(S3Syncer.sync_with_s5cmd))
         with patch("equity_lake.storage.s3_sync.subprocess.Popen", return_value=process), pytest.raises(S3RetryableError):
             unwrapped(syncer)
 
-        assert process.wait.call_args_list[0] == call(timeout=42)
+        assert process.communicate.call_args == call(timeout=42)
+        process.stdout.close.assert_called_once_with()
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=10)
 
     def test_aws_cli_sync_passes_configured_timeout(self) -> None:
         """sync_with_aws_cli must honor timeout_seconds; its TimeoutExpired mapping is only reachable then."""
         syncer = _syncer(timeout_seconds=42)
 
-        unwrapped = S3Syncer.sync_with_aws_cli.__wrapped__
+        unwrapped = cast("Callable[[S3Syncer], bool]", unwrap(S3Syncer.sync_with_aws_cli))
         with (
             patch(
                 "equity_lake.storage.s3_sync.subprocess.run",

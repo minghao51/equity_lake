@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820" role="img" aria-labelledby="title desc">
+  <title id="title">Signal Hub wireframe 02: Investigate</title>
+  <desc id="desc">Desktop mockup of a synthetic candidate, stored input values, a threshold ruler, scan provenance, and unavailable context.</desc>
+  <defs><style>
+    text{font-family:system-ui,sans-serif;fill:#172923}.brand{font-size:18px;font-weight:750}.nav{font-size:14px;font-weight:650}.hero{font-size:38px;font-weight:760;letter-spacing:-1.3px}.head{font-size:23px;font-weight:730;letter-spacing:-.4px}.label{font-size:12px;font-weight:750;letter-spacing:1px}.body{font-size:15px}.small{font-size:13px}.muted{fill:#4f6159}.green{fill:#165d47}.amber{fill:#714a13}.white{fill:#fff}.strong{font-weight:700}.panel{fill:#fff;stroke:#d5ddd6}.rule{stroke:#dce3dd}
+  </style></defs>
+  <rect width="1280" height="820" fill="#f4f6f1"/><rect width="1280" height="66" fill="#fff"/><path d="M0 66H1280" class="rule"/>
+  <rect x="36" y="19" width="28" height="28" rx="8" fill="#165d47"/><path d="M42 36l5-5 4 3 7-9" fill="none" stroke="#fff" stroke-width="2"/>
+  <text x="76" y="40" class="brand">Equity Lake <tspan class="muted" font-weight="450">/ Signal Hub</tspan></text>
+  <text x="550" y="40" class="nav green">Discover</text><path d="M546 65h69" stroke="#165d47" stroke-width="3"/>
+  <text x="650" y="40" class="nav muted">Research</text>
+  <rect x="1066" y="20" width="178" height="26" rx="13" fill="#eaf3ec"/><text x="1155" y="38" text-anchor="middle" class="label green">SYNTHETIC TOUR</text>
+  <text x="36" y="109" class="small green strong">← Back to filtered feed</text><text x="1244" y="109" text-anchor="end" class="label muted">02 / INVESTIGATE</text>
+  <text x="36" y="161" class="hero">XNAS:AAA</text>
+  <rect x="240" y="131" width="179" height="29" rx="14" fill="#eaf3ec"/><text x="329" y="150" text-anchor="middle" class="label green">UPSIDE CANDIDATE</text>
+  <text x="36" y="194" class="body muted">U.S. equities · XNAS session Jun 30, 2026 · SMA20 v1</text>
+  <rect x="1044" y="134" width="200" height="47" rx="9" fill="#165d47"/><text x="1144" y="164" text-anchor="middle" class="body white strong">Compare episode →</text>
+  <rect x="36" y="224" width="775" height="346" rx="16" class="panel"/>
+  <text x="60" y="260" class="label green">RECORDED TRIGGER</text>
+  <text x="60" y="299" class="head">The close cleared the upside threshold by 0.60 pp</text>
+  <text x="60" y="329" class="small muted">Signed deviation from SMA20 · percentage points (pp) compare percentages.</text>
+  <path d="M80 390H765" stroke="#91a69a" stroke-width="3"/>
+  <path d="M251 382v18m172-18v18m171-20v20" stroke="#74897d" stroke-width="2"/>
+  <path d="M594 366v34" stroke="#74897d" stroke-width="2" stroke-dasharray="4 4"/>
+  <circle cx="646" cy="390" r="7" fill="#165d47" stroke="#fff" stroke-width="2"/>
+  <text x="646" y="361" text-anchor="middle" class="small green strong">+2.60% observed</text>
+  <text x="251" y="421" text-anchor="middle" class="small muted">−2%</text><text x="423" y="421" text-anchor="middle" class="small muted">0%</text>
+  <text x="594" y="421" text-anchor="middle" class="small muted">+2% trigger</text>
+  <path d="M60 448h727M299 464v65M544 464v65" class="rule"/>
+  <text x="60" y="485" class="label muted">SPLIT-ADJUSTED CLOSE</text><text x="60" y="523" class="head">102.60</text>
+  <text x="324" y="485" class="label muted">20-DAY AVERAGE</text><text x="324" y="523" class="head">100.00</text>
+  <text x="568" y="485" class="label muted">TRIGGER USED</text><text x="568" y="523" class="head">+2.00%</text>
+  <rect x="831" y="224" width="413" height="346" rx="16" class="panel"/>
+  <text x="855" y="263" class="head">Evidence record</text><path d="M855 282h365m-365 57h365m-365 57h365m-365 57h365" class="rule"/>
+  <text x="855" y="314" class="small muted">Observation</text><text x="1220" y="314" text-anchor="end" class="small strong">Recorded in partial scan</text>
+  <text x="855" y="371" class="small muted">Scan completed</text><text x="1220" y="371" text-anchor="end" class="small strong">Jun 30 · 21:10 UTC</text>
+  <text x="855" y="428" class="small muted">Scan reference</text><text x="1220" y="428" text-anchor="end" class="small strong">Synthetic demo A</text>
+  <text x="855" y="485" class="small muted">Evidence environment</text><text x="1220" y="485" text-anchor="end" class="small strong">Synthetic</text>
+  <text x="855" y="537" class="small muted">A candidate is not an order.</text>
+  <rect x="36" y="590" width="1208" height="169" rx="16" class="panel"/>
+  <text x="60" y="631" class="head">What else was happening?</text>
+  <rect x="60" y="650" width="223" height="28" rx="14" fill="#f8edda"/><text x="171" y="669" text-anchor="middle" class="label amber">CONTEXT UNAVAILABLE</text>
+  <text x="60" y="705" class="body muted">No cutoff-qualified benchmark, volume, or filing context is attached to this observation.</text>
+  <text x="60" y="733" class="small muted">Recorded inputs explain the trigger, not what caused the market move.</text>
+  <text x="36" y="796" class="label muted">EQUITY LAKE / DESIGN WIREFRAME</text>
+</svg>

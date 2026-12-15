@@ -707,6 +707,14 @@ def _money(value: Decimal) -> str:
     return format(money_display(value), "f")
 
 
+def _reconcile_money(value: Decimal) -> str:
+    """Cents for normal amounts, with the exact text when cent rounding would hide a sub-cent delta."""
+    from equity_lake.portfolio import money_display
+
+    shown = _money(value)
+    return shown if money_display(value) == value else f"{shown} (exact {format(value, 'f')})"
+
+
 def _quantity(value: Decimal) -> str:
     return format(value, "f")
 
@@ -981,7 +989,9 @@ def portfolio_reconcile(
     Every line is reported as ``matched``, ``mismatched`` or ``unavailable`` with
     both quantities/amounts, the signed ``statement - ledger`` delta and the
     applied tolerance: 0.00000001 share and 0.01 USD, applied inclusively to
-    unrounded differences. A statement-only position is compared with ledger
+    unrounded differences. A cash amount that cannot be shown exactly in cents
+    is followed by its exact value, so a near-tolerance mismatch is never
+    rendered as equal to the tolerance. A statement-only position is compared with ledger
     quantity zero; a ledger holding the statement omits, a statement without a
     cash line, or a snapshot-time disagreement is ``unavailable`` — never an
     implicit zero. Overall state takes the worst line: unavailable beats
@@ -1043,7 +1053,7 @@ def portfolio_reconcile(
     typer.echo(f"portfolio reconcile at {projection.as_of.isoformat()} (account {label})")
     typer.echo(f"  statement snapshot {parsed.as_of.isoformat()}")
     for line in report.lines:
-        render = _money if line.line_type is ReconcileLineType.CASH else _quantity
+        render = _reconcile_money if line.line_type is ReconcileLineType.CASH else _quantity
         prefix = "cash" if line.instrument is None else f"quantity {line.label}"
         statement_value = "unavailable" if line.statement_value is None else render(line.statement_value)
         delta = "unavailable" if line.delta is None else render(line.delta)

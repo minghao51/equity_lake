@@ -11,6 +11,11 @@ REFITS ?= 12
 # Only 0 (destructive), 1 (dry run), and empty are accepted; anything else errors out.
 DRY ?= 0
 
+# Every CLI target that can read provider credentials or EQUITY_* settings loads
+# `.env` through `dotenvx run --`, as `daily` and `pipeline` already do. The
+# offline helpers (test*, preload, refit-preload, demo, showcase, reset-lake)
+# deliberately stay dotenvx-free: they need neither credentials nor .env overrides.
+
 # Default target
 help:
 	@echo "Equity EOD Data Pipeline - Available Commands:"
@@ -78,7 +83,7 @@ validate:
 # Data Pipeline Commands
 sync:
 	@echo "🔄 Starting S3 sync..."
-	@uv run equity sync
+	@dotenvx run -- uv run equity sync
 
 daily:
 	@echo "📊 Running daily EOD data ingestion..."
@@ -86,7 +91,7 @@ daily:
 
 query:
 	@echo "🦆 Running DuckDB query examples..."
-	uv run equity query
+	dotenvx run -- uv run equity query
 
 pipeline:
 	@echo "🚀 Running the full ingestion → features → ML pipeline..."
@@ -94,33 +99,33 @@ pipeline:
 
 monitor:
 	@echo "🩺 Running pipeline health checks..."
-	uv run equity monitor
+	dotenvx run -- uv run equity monitor
 
 fetch-macro:
 	@echo "📈 Fetching macro indicators for gold ETF analysis..."
-	uv run equity macro
+	dotenvx run -- uv run equity macro
 
 generate-test-data:
 	@echo "🎲 Generating realistic test data..."
-	uv run equity bootstrap sample
+	dotenvx run -- uv run equity bootstrap sample
 
 # News & Sentiment
 news:
 	@echo "📰 Fetching news with sentiment analysis..."
-	uv run equity news
+	dotenvx run -- uv run equity news
 
 news-dry:
 	@echo "🔍 Testing news fetching (dry run)..."
-	uv run equity news --dry-run --verbose
+	dotenvx run -- uv run equity news --dry-run --verbose
 
 # Social Sentiment
 sentiment:
 	@echo "📱 Fetching social sentiment (Reddit/Twitter)..."
-	uv run equity sentiment
+	dotenvx run -- uv run equity sentiment
 
 sentiment-dry:
 	@echo "🔍 Testing social sentiment fetching (dry run)..."
-	uv run equity sentiment --dry-run --verbose
+	dotenvx run -- uv run equity sentiment --dry-run --verbose
 
 # Testing
 test:

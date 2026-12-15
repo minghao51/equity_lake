@@ -34,6 +34,20 @@ logger = structlog.get_logger()
 FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
 
 
+def _safe_status_code(exc: BaseException) -> int | None:
+    """Return only an HTTP status code, never the provider's error message."""
+    for candidate in (exc, exc.__cause__):
+        if candidate is None:
+            continue
+        response = getattr(candidate, "response", None)
+        status_code = getattr(candidate, "status_code", None)
+        if status_code is None:
+            status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code <= 599:
+            return status_code
+    return None
+
+
 class EarningsTranscriptFetcher(MarketDataFetcher):
     """Fetch earnings call transcripts from Finnhub.
 
@@ -86,7 +100,12 @@ class EarningsTranscriptFetcher(MarketDataFetcher):
                 articles = self._fetch_ticker(ticker, trading_date)
                 all_articles.extend(articles)
             except Exception as exc:
-                logger.error("transcript_fetch_failed", ticker=ticker, error=str(exc))
+                logger.error(
+                    "transcript_fetch_failed",
+                    ticker=ticker,
+                    error_type=type(exc).__name__,
+                    status_code=_safe_status_code(exc),
+                )
 
         if not all_articles:
             logger.info("No earnings transcripts found (typical outside earnings season)")

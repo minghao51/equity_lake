@@ -6,6 +6,7 @@ from typing import Literal
 
 import polars as pl
 import structlog
+from deltalake import DeltaTable
 
 from equity_lake.core.instruments import InstrumentKey, normalize_identity_frame
 from equity_lake.core.paths import LAKE_DIR
@@ -35,7 +36,20 @@ class BacktestSignalGenerator(SignalGenerator):
         if not path.exists():
             raise FileNotFoundError(f"price table is missing for {instrument.market}")
         if (path / "_delta_log").exists():
-            frame = read_delta(table, lake_dir=self.lake_dir)
+            # Bound the scan to this instrument and its history up to the target
+            # session. The identity columns are optional (legacy ticker-only
+            # tables remain readable), and the exact Polars filter below is kept
+            # so the pushdown can only prune rows, never change the result.
+            columns = {field.name for field in DeltaTable(str(path)).schema().fields}
+            filters: list[tuple[str, str, object]] = [("date", "<=", target_date)]
+            for column, value in (
+                ("market", instrument.market),
+                ("mic", instrument.mic),
+                ("symbol", instrument.symbol),
+            ):
+                if column in columns:
+                    filters.append((column, "=", value))
+            frame = read_delta(table, lake_dir=self.lake_dir, filters=filters)
         else:
             files = sorted(path.rglob("*.parquet"))
             if not files:

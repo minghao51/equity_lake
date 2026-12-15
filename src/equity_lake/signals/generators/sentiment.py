@@ -1,6 +1,7 @@
 """News sentiment signal generator."""
 
 from datetime import date, timedelta
+from types import TracebackType
 
 import duckdb
 import structlog
@@ -29,7 +30,26 @@ class SentimentSignalGenerator(SignalGenerator):
         self.lookback_days = config.get("lookback_days", 7)
         self.con = duckdb.connect(":memory:")
         self.setup_error: str | None = None
+        self._closed = False
         self._setup_view()
+
+    def close(self) -> None:
+        """Release the in-memory DuckDB connection; safe to call repeatedly."""
+        if self._closed:
+            return
+        self._closed = True
+        self.con.close()
+
+    def __enter__(self) -> "SentimentSignalGenerator":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def _setup_view(self) -> None:
         """Create DuckDB view for locally stored news sentiment data."""
@@ -81,6 +101,8 @@ class SentimentSignalGenerator(SignalGenerator):
 
     def generate_outcome(self, instrument: InstrumentKey, target_date: date) -> GenerationOutcome:
         """Evaluate available news and distinguish neutral from missing coverage."""
+        if self._closed:
+            return GenerationOutcome(status="unavailable", detail="sentiment generator is closed")
         if instrument.market != "us_equity":
             return GenerationOutcome(status="unavailable", detail=f"sentiment enrichment is unsupported for {instrument.market}")
         if self.setup_error is not None:

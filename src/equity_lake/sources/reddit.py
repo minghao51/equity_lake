@@ -52,9 +52,12 @@ def _load_social_config(config_path: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         logger.warning("social_sources_config_not_found", path=str(path))
         return {}
+    from equity_lake.config.validators import parse_social_config
+
     with path.open() as f:
         data = yaml.safe_load(f)
-    return data if data else {}
+    # Malformed social YAML must fail at construction, not degrade to zero posts.
+    return parse_social_config(data)
 
 
 def _to_datetime(timestamp: float) -> datetime:

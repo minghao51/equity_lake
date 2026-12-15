@@ -27,13 +27,16 @@ both inside a single transaction.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -73,6 +76,50 @@ _DIRECTORY_MODE: Final[int] = 0o700
 _FILE_MODE: Final[int] = 0o600
 _CONNECT_TIMEOUT_SECONDS: Final[float] = 10.0
 _REBUILD_TABLE: Final[str] = "ledger_events_v2"
+
+# One process-wide mutex serialises in-process ledger writers and maintenance swaps;
+# the flock below extends the same exclusion to other processes. Both are re-entrant
+# because maintenance holds the lock across verification/backup and the swap helper
+# takes it again.
+_LEDGER_WRITE_MUTEX: Final[threading.RLock] = threading.RLock()
+_LEDGER_LOCK_STATE: Final[threading.local] = threading.local()
+
+
+@contextmanager
+def _ledger_write_lock(path: Path) -> Iterator[None]:
+    """Exclude writers for one ledger across threads and processes, including swaps.
+
+    The process-wide mutex handles threads. The fcntl lock is taken on the ledger
+    *directory*, whose inode survives ``os.replace`` of the database file: locking
+    the database inode would let a writer that opened it before a swap commit to
+    the replaced file. A directory lock needs no persistent sidecar file, so
+    dry-run modes still write nothing and the private directory keeps its exact
+    file layout. The descriptor and lock are always released, including on error.
+    """
+    with _LEDGER_WRITE_MUTEX:
+        depth = getattr(_LEDGER_LOCK_STATE, "depth", 0)
+        if depth:
+            _LEDGER_LOCK_STATE.depth = depth + 1
+            try:
+                yield
+            finally:
+                _LEDGER_LOCK_STATE.depth -= 1
+            return
+        directory = Path(path).parent
+        directory.mkdir(parents=True, exist_ok=True, mode=_DIRECTORY_MODE)
+        os.chmod(directory, stat.S_IMODE(directory.stat().st_mode) & _DIRECTORY_MODE)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _LEDGER_LOCK_STATE.depth = 1
+            try:
+                yield
+            finally:
+                _LEDGER_LOCK_STATE.depth = 0
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
 
 #: The live table, schema v2 (ADR-0031). v1 listed every kind but ``SPLIT``; a ``CHECK`` is part
 #: of the schema, so adding a kind is a schema change even when no column changes. The upgrade
@@ -304,63 +351,64 @@ class LedgerStore:
         if not batch:
             return AppendOutcome(inserted=0, unchanged=0)
 
-        connection = self._connect(writable=True)
-        recorded_at = datetime.now(UTC).isoformat()
-        inserted = 0
-        unchanged = 0
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            for event in batch:
-                stored = connection.execute(
-                    "SELECT content_digest FROM ledger_events WHERE account = ? AND external_id = ?",
-                    (event.account, event.external_id),
-                ).fetchone()
-                if stored is not None:
-                    if stored["content_digest"] != event.content_digest:
+        with _ledger_write_lock(self.path):
+            connection = self._connect(writable=True)
+            recorded_at = datetime.now(UTC).isoformat()
+            inserted = 0
+            unchanged = 0
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                for event in batch:
+                    stored = connection.execute(
+                        "SELECT content_digest FROM ledger_events WHERE account = ? AND external_id = ?",
+                        (event.account, event.external_id),
+                    ).fetchone()
+                    if stored is not None:
+                        if stored["content_digest"] != event.content_digest:
+                            raise LedgerConflictError(
+                                f"{event.event_type.value} external_id {event.external_id!r} is already stored with different content; "
+                                "corrections are explicit reversal/repair events (ADR-0024 decision 5)"
+                            )
+                        unchanged += 1
+                        continue
+                    occupied = connection.execute(
+                        "SELECT external_id FROM ledger_events WHERE account = ? AND sequence = ?",
+                        (event.account, event.sequence),
+                    ).fetchone()
+                    if occupied is not None:
                         raise LedgerConflictError(
-                            f"{event.event_type.value} external_id {event.external_id!r} is already stored with different content; "
-                            "corrections are explicit reversal/repair events (ADR-0024 decision 5)"
+                            f"{event.event_type.value} external_id {event.external_id!r} reuses stored source sequence "
+                            f"{event.sequence} of {occupied['external_id']!r}; ambiguous ordering is rejected"
                         )
-                    unchanged += 1
-                    continue
-                occupied = connection.execute(
-                    "SELECT external_id FROM ledger_events WHERE account = ? AND sequence = ?",
-                    (event.account, event.sequence),
-                ).fetchone()
-                if occupied is not None:
-                    raise LedgerConflictError(
-                        f"{event.event_type.value} external_id {event.external_id!r} reuses stored source sequence "
-                        f"{event.sequence} of {occupied['external_id']!r}; ambiguous ordering is rejected"
+                    values = _row_values(event, recorded_at)
+                    connection.execute(
+                        "INSERT INTO ledger_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (*values,),
                     )
-                values = _row_values(event, recorded_at)
-                connection.execute(
-                    "INSERT INTO ledger_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (*values,),
-                )
-                inserted += 1
-            connection.execute("COMMIT")
-        except sqlite3.IntegrityError as exc:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            # A constraint the event contract allows means the stored schema and this build
-            # disagree (a v1 CHECK without SPLIT). Name the mismatch and the upgrade instead of
-            # reporting a read failure: SQLite's message names columns and constraints, never
-            # bound values.
-            raise LedgerStoreError(
-                "the private ledger schema refused an event that the event contract allows "
-                f"({exc}); the stored schema and this build disagree - run `equity portfolio migrate` "
-                "if the ledger is older than this build"
-            ) from exc
-        except Exception:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-        finally:
-            _restrict_permissions(self.path)
-            connection.close()
+                    inserted += 1
+                connection.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                # A constraint the event contract allows means the stored schema and this build
+                # disagree (a v1 CHECK without SPLIT). Name the mismatch and the upgrade instead of
+                # reporting a read failure: SQLite's message names columns and constraints, never
+                # bound values.
+                raise LedgerStoreError(
+                    "the private ledger schema refused an event that the event contract allows "
+                    f"({exc}); the stored schema and this build disagree - run `equity portfolio migrate` "
+                    "if the ledger is older than this build"
+                ) from exc
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                _restrict_permissions(self.path)
+                connection.close()
 
-        logger.info("portfolio_ledger_append", inserted=inserted, unchanged=unchanged)
-        return AppendOutcome(inserted=inserted, unchanged=unchanged)
+            logger.info("portfolio_ledger_append", inserted=inserted, unchanged=unchanged)
+            return AppendOutcome(inserted=inserted, unchanged=unchanged)
 
     def _connect(self, *, writable: bool) -> sqlite3.Connection:
         if writable:
@@ -949,23 +997,26 @@ def _replace_atomically(source: Path, target: Path, *, expected: LedgerFileVerif
     The temporary file never shares a name with a backup, is removed on any failure, and the
     replacement is re-verified so a corrupt copy can never become the ledger.
     """
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    temp = target.with_name(f"{target.name}.restore-{stamp}.tmp")
-    try:
-        shutil.copy2(source, temp)
-        os.chmod(temp, _FILE_MODE)
-        if _sha256_file(temp) != expected.sha256:
-            raise LedgerStoreError("the candidate copy does not match its source byte for byte; the ledger was not replaced")
-        os.replace(temp, target)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
-    os.chmod(target, _FILE_MODE)
-    _restrict_permissions(target)
-    restored = verify_ledger_file(target, expect_version=expected.schema_version)
-    if (restored.sha256, restored.row_count, restored.record_digest) != (expected.sha256, expected.row_count, expected.record_digest):
-        raise LedgerStoreError("the replaced ledger disagrees with the candidate (sha256, row count or record digest); restore the backup beside it")
-    return restored
+    with _ledger_write_lock(target):
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        temp = target.with_name(f"{target.name}.restore-{stamp}.tmp")
+        try:
+            shutil.copy2(source, temp)
+            os.chmod(temp, _FILE_MODE)
+            if _sha256_file(temp) != expected.sha256:
+                raise LedgerStoreError("the candidate copy does not match its source byte for byte; the ledger was not replaced")
+            os.replace(temp, target)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        os.chmod(target, _FILE_MODE)
+        _restrict_permissions(target)
+        restored = verify_ledger_file(target, expect_version=expected.schema_version)
+        if (restored.sha256, restored.row_count, restored.record_digest) != (expected.sha256, expected.row_count, expected.record_digest):
+            raise LedgerStoreError(
+                "the replaced ledger disagrees with the candidate (sha256, row count or record digest); restore the backup beside it"
+            )
+        return restored
 
 
 def restore_ledger(candidate: Path, path: Path | None = None, *, apply: bool = False) -> LedgerRestoreReport:
@@ -1019,20 +1070,23 @@ def restore_ledger(candidate: Path, path: Path | None = None, *, apply: bool = F
     if not apply or already_identical:
         return report
 
-    needed = candidate_path.stat().st_size + (target.stat().st_size if current is not None else 0)
-    _require_space_beside(target, needed, what="the restore")
-    backup = _write_verified_backup(target, source=current) if current is not None else None
-    restored = _replace_atomically(candidate_path, target, expected=verified_candidate)
-    logger.info(
-        "portfolio_ledger_restored",
-        rows=restored.row_count,
-        candidate=verified_candidate.filename,
-        backup=backup.filename if backup is not None else None,
-        rolled_back_rows=rolled_back_rows,
-    )
-    return report.model_copy(
-        update={"applied": True, "backup_filename": backup.filename if backup else None, "backup_sha256": backup.sha256 if backup else None}
-    )
+    # One lock spans the backup, the swap and the post-swap verification: a writer
+    # that starts here waits for the new file instead of committing to the old inode.
+    with _ledger_write_lock(target):
+        needed = candidate_path.stat().st_size + (target.stat().st_size if current is not None else 0)
+        _require_space_beside(target, needed, what="the restore")
+        backup = _write_verified_backup(target, source=current) if current is not None else None
+        restored = _replace_atomically(candidate_path, target, expected=verified_candidate)
+        logger.info(
+            "portfolio_ledger_restored",
+            rows=restored.row_count,
+            candidate=verified_candidate.filename,
+            backup=backup.filename if backup is not None else None,
+            rolled_back_rows=rolled_back_rows,
+        )
+        return report.model_copy(
+            update={"applied": True, "backup_filename": backup.filename if backup else None, "backup_sha256": backup.sha256 if backup else None}
+        )
 
 
 def compact_ledger(path: Path | None = None, *, apply: bool = False) -> LedgerCompactionReport:
@@ -1062,38 +1116,39 @@ def compact_ledger(path: Path | None = None, *, apply: bool = False) -> LedgerCo
     if not apply:
         return report
 
-    _require_space_beside(target, 2 * target.stat().st_size, what="the compaction")
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    rebuilt = target.with_name(f"{target.name}.compact-{stamp}.tmp")
-    try:
-        connection = sqlite3.connect(target, timeout=_CONNECT_TIMEOUT_SECONDS, isolation_level=None)
+    with _ledger_write_lock(target):
+        _require_space_beside(target, 2 * target.stat().st_size, what="the compaction")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        rebuilt = target.with_name(f"{target.name}.compact-{stamp}.tmp")
         try:
-            connection.execute("PRAGMA busy_timeout=10000")
-            connection.execute("VACUUM INTO ?", (str(rebuilt),))
-        finally:
-            connection.close()
-        compacted = verify_ledger_file(rebuilt, expect_version=PORTFOLIO_SCHEMA_VERSION)
-        if (compacted.schema_version, compacted.row_count, compacted.record_digest) != (
-            before.schema_version,
-            before.row_count,
-            before.record_digest,
-        ):
-            raise LedgerStoreError("the rebuilt ledger does not preserve the record (version, row count or record digest); nothing was replaced")
-        backup = _write_verified_backup(target, source=before)
-        restored = _replace_atomically(rebuilt, target, expected=compacted)
-        rebuilt.unlink(missing_ok=True)
-    except BaseException:
-        rebuilt.unlink(missing_ok=True)
-        raise
-    logger.info("portfolio_ledger_compacted", rows=restored.row_count, before_bytes=report.before_bytes, after_bytes=target.stat().st_size)
-    return report.model_copy(
-        update={
-            "applied": True,
-            "after_bytes": target.stat().st_size,
-            "backup_filename": backup.filename,
-            "backup_sha256": backup.sha256,
-        }
-    )
+            connection = sqlite3.connect(target, timeout=_CONNECT_TIMEOUT_SECONDS, isolation_level=None)
+            try:
+                connection.execute("PRAGMA busy_timeout=10000")
+                connection.execute("VACUUM INTO ?", (str(rebuilt),))
+            finally:
+                connection.close()
+            compacted = verify_ledger_file(rebuilt, expect_version=PORTFOLIO_SCHEMA_VERSION)
+            if (compacted.schema_version, compacted.row_count, compacted.record_digest) != (
+                before.schema_version,
+                before.row_count,
+                before.record_digest,
+            ):
+                raise LedgerStoreError("the rebuilt ledger does not preserve the record (version, row count or record digest); nothing was replaced")
+            backup = _write_verified_backup(target, source=before)
+            restored = _replace_atomically(rebuilt, target, expected=compacted)
+            rebuilt.unlink(missing_ok=True)
+        except BaseException:
+            rebuilt.unlink(missing_ok=True)
+            raise
+        logger.info("portfolio_ledger_compacted", rows=restored.row_count, before_bytes=report.before_bytes, after_bytes=target.stat().st_size)
+        return report.model_copy(
+            update={
+                "applied": True,
+                "after_bytes": target.stat().st_size,
+                "backup_filename": backup.filename,
+                "backup_sha256": backup.sha256,
+            }
+        )
 
 
 def export_verified_backup(output_dir: Path, path: Path | None = None, *, apply: bool = False) -> LedgerBackupReport:
@@ -1516,6 +1571,20 @@ def _write_prune_manifest(target: Path, manifest: LedgerPruneManifest) -> str:
 def prune_ledger(path: Path | None = None, *, before: datetime, apply: bool = False, backup: Path | None = None) -> LedgerPruneReport:
     """Collapse ledger history before ``before`` into a verified checkpoint (ADR-0036).
 
+    Report-only by default and writes nothing. An applied prune holds the ledger write lock
+    from verification through the swap, so no writer can commit to the file that is replaced.
+    See :func:`_prune_ledger_locked` for the full contract and refusals.
+    """
+    target = Path(path) if path is not None else portfolio_db_path()
+    if not apply:
+        return _prune_ledger_locked(target, before=before, apply=False, backup=backup)
+    with _ledger_write_lock(target):
+        return _prune_ledger_locked(target, before=before, apply=True, backup=backup)
+
+
+def _prune_ledger_locked(target: Path, *, before: datetime, apply: bool, backup: Path | None) -> LedgerPruneReport:
+    """Plan or apply one prune; the caller holds the write lock when ``apply`` is set.
+
     Report-only by default: the plan is computed and returned and **nothing is written** — no
     backup, no copy, no manifest, no directory, no journal. ``apply=True`` first obtains a
     verified backup whose sha256 it records (a supplied ``backup`` is re-verified and must be
@@ -1531,7 +1600,6 @@ def prune_ledger(path: Path | None = None, *, before: datetime, apply: bool = Fa
     retained event; a supplied backup does not match the ledger; or replay of the pruned ledger
     does not equal the pre-prune book. A cut already pruned is a no-op that writes nothing.
     """
-    target = Path(path) if path is not None else portfolio_db_path()
     source, cut, events = _prune_inputs(target, before)
     root = _checkpoint_root(cut)
     existing = tuple(event for event in events if event.external_source == PRUNE_CHECKPOINT_SOURCE and event.external_id.startswith(f"{root}-"))

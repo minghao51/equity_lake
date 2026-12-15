@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820" role="img" aria-labelledby="title desc">
+  <title id="title">Signal Hub wireframe 01: Discover</title>
+  <desc id="desc">Desktop mockup showing three synthetic observations, scan coverage, an AAA candidate preview, and a separate research finding.</desc>
+  <defs><style>
+    text{font-family:system-ui,sans-serif;fill:#172923}.brand{font-size:18px;font-weight:750}.nav{font-size:14px;font-weight:650}.hero{font-size:38px;font-weight:760;letter-spacing:-1.3px}.head{font-size:23px;font-weight:730;letter-spacing:-.4px}.label{font-size:12px;font-weight:750;letter-spacing:1px}.body{font-size:15px}.small{font-size:13px}.muted{fill:#4f6159}.green{fill:#165d47}.amber{fill:#714a13}.white{fill:#fff}.strong{font-weight:700}.panel{fill:#fff;stroke:#d5ddd6}.rule{stroke:#dce3dd}
+  </style></defs>
+  <rect width="1280" height="820" fill="#f4f6f1"/>
+  <rect width="1280" height="66" fill="#fff"/>
+  <path d="M0 66H1280" class="rule"/>
+  <rect x="36" y="19" width="28" height="28" rx="8" fill="#165d47"/>
+  <path d="M42 36l5-5 4 3 7-9" fill="none" stroke="#fff" stroke-width="2"/>
+  <text x="76" y="40" class="brand">Equity Lake <tspan class="muted" font-weight="450">/ Signal Hub</tspan></text>
+  <text x="550" y="40" class="nav green">Discover</text><path d="M546 65h69" stroke="#165d47" stroke-width="3"/>
+  <text x="650" y="40" class="nav muted">Research</text>
+  <rect x="1066" y="20" width="178" height="26" rx="13" fill="#eaf3ec"/><text x="1155" y="38" text-anchor="middle" class="label green">SYNTHETIC TOUR</text>
+  <text x="36" y="106" class="label green">01 / DISCOVER</text>
+  <text x="36" y="153" class="hero">What stood out?</text>
+  <text x="36" y="183" class="body muted">U.S. equities · XNAS session Jun 30, 2026 · SMA20 rule</text>
+  <rect x="828" y="97" width="416" height="89" rx="12" class="panel"/>
+  <text x="848" y="124" class="label amber">LATEST ATTEMPT · PARTIAL</text><text x="1224" y="124" text-anchor="end" class="small">Jun 30 · 21:10 UTC</text>
+  <text x="848" y="157" class="label green">LAST SUCCESS</text><text x="1224" y="157" text-anchor="end" class="small">Jun 29 · 21:10 UTC</text>
+  <rect x="36" y="211" width="1208" height="88" rx="14" class="panel"/>
+  <path d="M338 232v46m302-46v46m302-46v46" class="rule"/>
+  <text x="56" y="241" class="label muted">EVALUATED / IN SCOPE</text><text x="56" y="277" class="head">2 / 3</text>
+  <text x="358" y="241" class="label green">TRIGGERED</text><text x="358" y="277" class="head">1</text>
+  <text x="660" y="241" class="label muted">EVALUATED · NO TRIGGER</text><text x="660" y="277" class="head">1</text>
+  <text x="962" y="241" class="label amber">BLOCKED / NOT SCHEDULED</text><text x="962" y="277" class="head">1 / 0</text>
+  <rect x="36" y="321" width="133" height="35" rx="8" class="panel"/><text x="50" y="343" class="small strong">Venue: XNAS ▾</text>
+  <rect x="180" y="321" width="163" height="35" rx="8" class="panel"/><text x="194" y="343" class="small strong">Session: Jun 30 ▾</text>
+  <rect x="354" y="321" width="163" height="35" rx="8" class="panel"/><text x="368" y="343" class="small strong">All outcomes ▾</text>
+  <text x="1244" y="343" text-anchor="end" class="small muted">3 observations · newest first</text>
+  <rect x="36" y="376" width="459" height="382" rx="16" class="panel"/>
+  <text x="56" y="414" class="head">Signal feed</text>
+  <rect x="52" y="432" width="427" height="85" rx="10" fill="#eaf3ec" stroke="#81a997"/>
+  <text x="68" y="462" class="body strong">XNAS:AAA</text><text x="460" y="462" text-anchor="end" class="label green">UPSIDE CANDIDATE</text>
+  <text x="68" y="491" class="small muted">Jun 30 · +2.60% vs SMA20 · +2.00% trigger</text>
+  <text x="68" y="552" class="body strong">XNAS:BBB</text><text x="460" y="552" text-anchor="end" class="label muted">NO TRIGGER</text>
+  <text x="68" y="579" class="small muted">Jun 30 · Evaluated; condition not met</text><path d="M56 605h419" class="rule"/>
+  <text x="68" y="638" class="body strong">XNAS:CCC</text><text x="460" y="638" text-anchor="end" class="label amber">BLOCKED</text>
+  <text x="68" y="665" class="small muted">Jun 30 · Required price bar unavailable</text>
+  <text x="56" y="730" class="small muted">Recorded observations, not trading instructions.</text>
+  <rect x="515" y="376" width="729" height="210" rx="16" class="panel"/>
+  <text x="539" y="410" class="label green">SELECTED OBSERVATION / XNAS:AAA</text>
+  <text x="539" y="451" class="head">2.60% above the 20-day average</text>
+  <text x="539" y="482" class="body muted">The recorded deviation cleared the +2.00% upside threshold.</text>
+  <rect x="539" y="516" width="171" height="44" rx="9" fill="#165d47"/><text x="624" y="544" text-anchor="middle" class="body white strong">Investigate signal →</text>
+  <rect x="515" y="602" width="729" height="156" rx="16" class="panel"/>
+  <text x="539" y="636" class="label green">FEATURED FINDING · SYNTHETIC RESEARCH</text>
+  <text x="539" y="671" class="head">A threshold crossing is not performance evidence</text>
+  <text x="539" y="701" class="small muted">Illustrative finding · separate from this observed candidate</text>
+  <text x="539" y="734" class="small green strong">Read finding →</text>
+  <text x="36" y="796" class="label muted">EQUITY LAKE / DESIGN WIREFRAME</text><text x="1244" y="796" text-anchor="end" class="small muted">Discover → Investigate → Compare</text>
+</svg>

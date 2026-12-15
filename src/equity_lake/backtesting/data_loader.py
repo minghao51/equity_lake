@@ -53,10 +53,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import polars as pl
 import structlog
@@ -66,6 +67,7 @@ from equity_lake.core.availability import (  # pyright: ignore[reportMissingImpo
     TOTAL_RETURN_UNAVAILABLE,
     AvailabilityContractError,
     CoverageBasis,
+    source_observable_session,
 )
 from equity_lake.core.instruments import (  # pyright: ignore[reportMissingImports] -- source import verified by uv
     IDENTITY_COLUMNS,
@@ -92,6 +94,51 @@ _PIT_ACTION_CONTEXT = "__pit_action_context"
 #: to the code path that produced the digest.
 SNAPSHOT_SOURCE_DELTA = "lake:delta"
 SNAPSHOT_SOURCE_PARQUET = "lake:parquet"
+
+
+def point_in_time_adjustment_boundaries(
+    dates: Sequence[date],
+    actions: pl.DataFrame,
+    instrument: InstrumentKey,
+    *,
+    coverage_basis: CoverageBasis,
+) -> list[int]:
+    """Anchor indices where the observable split set can change.
+
+    ``with_price_adjustment`` only applies a split once its ex-date — and, on
+    the strict basis, its source-observable session — has passed the cutoff.
+    Between two such boundaries every prefix adjustment is identical, so one
+    adjusted frame can be computed for the interval and sliced per anchor.
+    Unrecognized clocks or unsorted dates yield extra (never fewer) boundaries;
+    the reader remains the sole authority on whether an event applies.
+    """
+    count = len(dates)
+    if count == 0:
+        return []
+    if list(dates) != sorted(dates):
+        return [*range(count), count]
+    if actions.is_empty() or not {"ex_date", "action"}.issubset(actions.columns):
+        return [0, count]
+    boundaries: set[int] = {0, count}
+    for row in actions.filter(pl.col("action") == "split").to_dicts():
+        ex_date = row.get("ex_date")
+        if not isinstance(ex_date, date):
+            continue
+        thresholds = [ex_date]
+        if coverage_basis == "source_clock":
+            source_time = row.get("source_available_at")
+            if isinstance(source_time, datetime):
+                try:
+                    thresholds.append(source_observable_session(instrument, source_time))
+                except AvailabilityContractError:
+                    # The reader rejects an unreadable clock; the ex-date boundary
+                    # above is still enough to keep the legacy fallback available.
+                    continue
+        for threshold in thresholds:
+            index = bisect_left(dates, threshold)
+            if 0 < index < count:
+                boundaries.add(index)
+    return sorted(boundaries)
 
 
 def _json_default(value: object) -> str:
@@ -636,6 +683,43 @@ class BacktestDataLoader:
             if not dates:
                 continue
 
+            # Indicators and split-neutral marks only ever read dates <= the
+            # decision date. Between observable split events the adjusted frame
+            # is unchanged, so build it once per interval and slice it per
+            # session instead of re-adjusting a growing history every time.
+            boundaries = point_in_time_adjustment_boundaries(dates, actions, instrument, coverage_basis=self.coverage_basis)
+            adjusted_frames: dict[int, tuple[pl.DataFrame | None, dict[date, int]]] = {}
+
+            def adjusted_for(
+                index: int,
+                *,
+                boundaries: list[int] = boundaries,
+                frames: dict[int, tuple[pl.DataFrame | None, dict[date, int]]] = adjusted_frames,
+                dates: list[date] = dates,
+                subset: pl.DataFrame = subset,
+                actions: pl.DataFrame = actions,
+                coverage: pl.DataFrame = coverage,
+            ) -> tuple[pl.DataFrame | None, dict[date, int], bool]:
+                start = boundaries[bisect_right(boundaries, index) - 1]
+                if start not in frames:
+                    cutoff = dates[boundaries[bisect_right(boundaries, index)] - 1]
+                    history = subset.filter(pl.col("date") <= pl.lit(cutoff))
+                    try:
+                        bulk = with_price_adjustment(
+                            history,
+                            actions,
+                            coverage=coverage,
+                            method=method,
+                            as_of=cutoff,
+                            coverage_basis=self.coverage_basis,
+                        )
+                    except AvailabilityContractError:
+                        frames[start] = (None, {})
+                    else:
+                        frames[start] = (bulk, {day: position for position, day in enumerate(bulk["date"].to_list())})
+                frame, positions = frames[start]
+                return frame, positions, frame is not None and dates[index] in positions
+
             marks: dict[str, list[object]] = {column: [] for column in ("open", "high", "low", "close", "volume") if column in subset.columns}
             versions: list[str | None] = []
             schema_versions: list[int | None] = []
@@ -645,7 +729,7 @@ class BacktestDataLoader:
             last_valid_date: date | None = None
             last_index_close: float | None = None
 
-            for decision_date in dates:
+            for index, decision_date in enumerate(dates):
                 history = subset.filter(pl.col("date") <= decision_date)
                 adjusted = pl.DataFrame()
                 try:
@@ -656,9 +740,15 @@ class BacktestDataLoader:
                         )
                         metadata_row = verified.row(-1, named=True)
                         current = subset.filter(pl.col("date") == decision_date)
+                        bulk = False
                     else:
-                        adjusted = with_price_adjustment(
-                            history, actions, coverage=coverage, method=method, as_of=decision_date, coverage_basis=self.coverage_basis
+                        bulk_frame, _, bulk = adjusted_for(index)
+                        adjusted = (
+                            cast(pl.DataFrame, bulk_frame)
+                            if bulk
+                            else with_price_adjustment(
+                                history, actions, coverage=coverage, method=method, as_of=decision_date, coverage_basis=self.coverage_basis
+                            )
                         )
                         current = adjusted.filter(pl.col("date") == decision_date)
                         metadata_row = None
@@ -684,6 +774,12 @@ class BacktestDataLoader:
                 current_row = current.row(0, named=True)
                 if metadata_row is None:
                     metadata_row = current_row
+                    if bulk:
+                        # The interval frame was built at its last anchor; the
+                        # source age belongs to this decision's own session.
+                        source_time = current_row.get("action_source_available_at")
+                        source_age = None if source_time is None else (decision_date - source_observable_session(instrument, source_time)).days
+                        metadata_row = {**current_row, "action_source_age_days": source_age}
                 current_close = float(current_row["close"])
                 if current_close <= 0:
                     raise AvailabilityContractError(f"Non-positive adjusted close for {instrument.display_key} on {decision_date}")

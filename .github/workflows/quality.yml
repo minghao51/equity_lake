@@ -141,9 +141,6 @@ jobs:
       - name: Recursive Markdown ratchet
         run: make lint-md
 
-      - name: MkDocs build
-        run: uv run mkdocs build
-
       - name: Internal link validation
         run: uv run mkdocs build --site-dir /tmp/equity-lake-site
 

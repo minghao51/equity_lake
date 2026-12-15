@@ -377,8 +377,10 @@ def read_delta(
     Args:
         filters: Optional predicate list (``[(col, op, value), ...]`` ANDed
             together) for bounded reads. Date/numeric predicates are pushed down
-            to delta-rs; **string** predicates are applied in Polars after the
-            read (see :func:`_split_filters`).
+            to delta-rs. String equality predicates are also pushed down when the
+            table's files can be filtered by Arrow; on Arrow ``string_view``
+            drift they fall back to the Polars residual path (see
+            :func:`_split_filters`). Other string predicates stay residual.
         columns: Optional projection; only these columns are materialized.
 
     Raises:
@@ -467,16 +469,9 @@ def _read_delta_frame(
 
     pushdown, residual = _split_filters(dt, table, filters)
     read_columns, hidden_columns = _with_residual_columns(columns, residual)
-    projected = read_columns is not None or bool(pushdown)
-    try:
-        # pyarrow rejects an empty filter list ("Malformed filters"), so an
-        # all-residual predicate set reads with filters=None.
-        arrow_filters = pushdown or None
-        arrow = dt.to_pyarrow_table(columns=read_columns, filters=arrow_filters) if projected else dt.to_pyarrow_table()
-        frame = cast(pl.DataFrame, pl.from_arrow(arrow))
-    except Exception as exc:
-        logger.exception("delta_read_failed", table=table, path=str(table_path))
-        raise DeltaReadError(table, exc) from exc
+    equality = [predicate for predicate in residual if predicate[1] in {"=", "=="} and isinstance(predicate[2], str)]
+    arrow = _scan_with_equality_fallback(dt, table, table_path, pushdown, equality, read_columns)
+    frame = cast(pl.DataFrame, pl.from_arrow(arrow))
 
     if residual:
         logger.debug("delta_read_residual_filter", table=table, columns=[column for column, _op, _value in residual])
@@ -484,6 +479,51 @@ def _read_delta_frame(
     if hidden_columns:
         frame = frame.drop(hidden_columns)
     return frame, read_version
+
+
+def _scan_with_equality_fallback(
+    dt: DeltaTable,
+    table: str,
+    table_path: Path,
+    pushdown: list[tuple[str, str, Any]],
+    equality: list[tuple[str, str, Any]],
+    read_columns: list[str] | None,
+) -> pa.Table:
+    """Arrow-scan string equality when possible, falling back to the residual path.
+
+    A merge rewrite can leave Parquet files with Arrow ``string_view`` columns
+    (ADR-0023) even though the Delta log says ``string``; those files have no
+    comparison kernels. The retry keeps exact results on drifted tables.
+    """
+
+    def read(predicates: list[tuple[str, str, Any]]) -> pa.Table:
+        if read_columns is not None or predicates:
+            # pyarrow rejects an empty filter list ("Malformed filters").
+            return dt.to_pyarrow_table(columns=read_columns, filters=predicates or None)
+        return dt.to_pyarrow_table()
+
+    def fail(exc: Exception) -> None:
+        logger.exception("delta_read_failed", table=table, path=str(table_path))
+        raise DeltaReadError(table, exc) from exc
+
+    try:
+        return read([*pushdown, *equality])
+    except pa.ArrowNotImplementedError as exc:
+        if not equality:
+            fail(exc)
+        logger.debug(
+            "delta_string_equality_pushdown_fallback",
+            table=table,
+            columns=[column for column, _op, _value in equality],
+            error=str(exc),
+        )
+        try:
+            return read(pushdown)
+        except Exception as exc:
+            fail(exc)
+    except Exception as exc:
+        fail(exc)
+    raise AssertionError("unreachable: every read path returns or raises")  # pragma: no cover
 
 
 #: Operators accepted for a string filter that cannot be pushed down.
@@ -501,7 +541,9 @@ def _split_filters(
     as Arrow ``string_view``, and PyArrow has no comparison kernels for that type
     (verified 21.x and 22.x): ``=``, ``in``, ``>=`` and even a cast-then-compare
     raise ``ArrowNotImplementedError``. The Delta log still declares ``string``,
-    so the only safe policy is to keep string predicates out of the pushdown.
+    so this conservative split keeps all string predicates residual; a string
+    equality may be promoted to the Arrow scan at read time only with an
+    automatic fallback to this path (ADR-0023 decision 3).
     """
     if not filters:
         return [], []

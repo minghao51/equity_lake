@@ -215,24 +215,27 @@ def signal_scan(
 
     ensure_dirs()
     scanner = SignalScanner(sc, wl, instruments=instruments)
-    signals = scanner.scan(target_date)
-    formatted = scanner.format_signals(signals, fmt)
+    try:
+        signals = scanner.scan(target_date)
+        formatted = scanner.format_signals(signals, fmt)
 
-    if output:
-        Path(output).write_text(formatted, encoding="utf-8")
-        typer.echo(f"Saved to {output}")
-    else:
-        typer.echo(formatted)
+        if output:
+            Path(output).write_text(formatted, encoding="utf-8")
+            typer.echo(f"Saved to {output}")
+        else:
+            typer.echo(formatted)
 
-    report = getattr(scanner, "last_report", None)
-    if isinstance(report, SignalScanReport):
-        report_path = save_scan_report(report)
-        counts = json.dumps(report.outcome_counts, sort_keys=True)
-        typer.secho(f"Signal scan status: {report.status}; outcomes={counts}; report={report_path}", err=True)
+        report = getattr(scanner, "last_report", None)
+        if isinstance(report, SignalScanReport):
+            report_path = save_scan_report(report)
+            counts = json.dumps(report.outcome_counts, sort_keys=True)
+            typer.secho(f"Signal scan status: {report.status}; outcomes={counts}; report={report_path}", err=True)
 
-    if signals:
-        scanner.save_history(signals)
+        if signals:
+            scanner.save_history(signals)
 
-    if isinstance(report, SignalScanReport) and report.status == "failed":
-        typer.secho("All required scan evaluations failed; see the saved scan report for per-generator outcomes.", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1)
+        if isinstance(report, SignalScanReport) and report.status == "failed":
+            typer.secho("All required scan evaluations failed; see the saved scan report for per-generator outcomes.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1)
+    finally:
+        scanner.close()

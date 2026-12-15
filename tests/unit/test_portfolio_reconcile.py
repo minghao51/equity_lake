@@ -9,7 +9,7 @@ real account, the lake or ``data/``, and no price mark is involved.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -238,6 +238,20 @@ class TestReconciliation:
         assert just_over.state is ReconcileState.MISMATCHED
         assert Decimal("0.00000001") == QUANTITY_TOLERANCE
         assert Decimal("0.01") == CASH_TOLERANCE
+
+    @pytest.mark.parametrize("precision", [1, 28])
+    def test_cash_comparison_ignores_the_callers_global_decimal_precision(self, precision: int) -> None:
+        """100.014 against 100.00 exceeds 0.01 at any process-global precision (ADR-0026 decisions 3, 6)."""
+        projection = replay_ledger([_event(1, "OPENING", "100")], account=ACCOUNT, as_of=ORACLE_AS_OF)
+        statement = parse_statement_text(statement_text(cash_row("100.014")))
+
+        with localcontext(Context(prec=precision)):
+            report = reconcile(projection, statement)
+
+        cash_line = report.lines[0]
+        assert cash_line.delta == Decimal("0.014")
+        assert cash_line.state is ReconcileState.MISMATCHED
+        assert report.state is ReconcileState.MISMATCHED
 
     def test_delta_is_signed_statement_minus_ledger(self) -> None:
         report = reconcile(oracle_projection(), parse_statement_text(statement_text(cash_row("900"), position_row("9"))))

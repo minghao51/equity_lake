@@ -7,7 +7,7 @@ Sends alerts on issues. Driven via the ``equity monitor`` Typer command.
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,49 @@ _MARKET_DISPLAY = {
 CHECK_PASS = "pass"
 CHECK_FAIL = "fail"
 CHECK_NOT_APPLICABLE = "not_applicable"
+
+#: Display evidence states. The values are intentionally the ``Notice`` values in
+#: ``dashboard/components.py``: monitoring names the state, and each renderer keeps its
+#: own presentation. An empty/vacuous report is never a verified pass — the same rule
+#: the Data Readiness panel applies to the same report.
+HEALTH_STATE_UNAVAILABLE = "unavailable"
+HEALTH_STATE_PARTIAL = "partial"
+HEALTH_STATE_WARNING = "warning"
+HEALTH_STATE_SUCCESS = "success"
+
+
+def health_evidence_state(health: Mapping[str, Any] | None) -> str:
+    """Classify a saved health report as evidence, never as an empty success.
+
+    A report is a verified success only when it carries metrics, at least one check
+    that was actually evaluated *and passed*, and no alert or negative verdict.
+    ``not_applicable`` checks are not evaluations — even when the legacy boolean
+    map marks them true — so a report whose only checks are N/A is PARTIAL. Missing
+    or empty check evidence is PARTIAL, and missing evidence is UNAVAILABLE, never
+    SUCCESS.
+    """
+    if not health:
+        return HEALTH_STATE_UNAVAILABLE
+    if health.get("alerts"):
+        return HEALTH_STATE_WARNING
+    if not health.get("metrics"):
+        return HEALTH_STATE_PARTIAL
+
+    statuses = dict(health.get("check_status") or {})
+    results = dict(health.get("check_results") or {})
+    evaluated_statuses = [str(value) for value in statuses.values() if str(value) != CHECK_NOT_APPLICABLE]
+    evaluated_results = [
+        bool(value)
+        for name, value in results.items()
+        # N/A checks keep a vacuous True in the boolean map; they are not passes.
+        if str(statuses.get(name)) != CHECK_NOT_APPLICABLE
+    ]
+
+    if CHECK_FAIL in evaluated_statuses or not all(evaluated_results) or health.get("healthy") is False:
+        return HEALTH_STATE_WARNING
+    if CHECK_PASS not in evaluated_statuses and not any(evaluated_results):
+        return HEALTH_STATE_PARTIAL
+    return HEALTH_STATE_SUCCESS
 
 
 def _price_market_paths(lake_dir: Path | None = None, markets: Sequence[str] | None = None) -> dict[str, Path]:

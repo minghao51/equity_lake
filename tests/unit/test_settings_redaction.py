@@ -13,7 +13,7 @@ import pytest
 
 from equity_lake.cli.commands.admin import config_export, config_get, config_show
 from equity_lake.core.logging import redact_secrets, setup_structured_logging
-from equity_lake.core.settings import AlertingSettings, Settings
+from equity_lake.core.settings import AlertingSettings, ConsoleSettings, Settings
 from equity_lake.dashboard.exporter import DashboardExporter
 from equity_lake.monitoring.alerting import WebhookAlerter
 
@@ -34,6 +34,28 @@ def test_dashboard_export_redacts_webhook_url(monkeypatch: pytest.MonkeyPatch, t
     html_output = (tmp_path / "site" / "config.html").read_text(encoding="utf-8")
     assert _SYNTHETIC_WEBHOOK_URL not in json_output
     assert _SYNTHETIC_WEBHOOK_URL not in html_output
+    assert _REDACTED in json_output
+    assert _REDACTED in html_output
+
+
+def test_dashboard_export_redacts_private_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    private_dir = tmp_path / "synthetic-private-marks"
+    private_dir.mkdir()
+    settings = Settings(console=ConsoleSettings(private_dir=private_dir))
+    monkeypatch.setattr("equity_lake.dashboard.exporter.get_settings", lambda: settings)
+    monkeypatch.setattr("equity_lake.dashboard.exporter.MARKET_DATASETS", {})
+    monkeypatch.setattr(DashboardExporter, "_load_health_report", lambda self: None)
+    monkeypatch.setattr(DashboardExporter, "_load_updates", lambda self: {"history": [], "pipeline_results": []})
+
+    output_dir = tmp_path / "site"
+    DashboardExporter(output_dir).write()
+
+    json_output = (output_dir / settings.dashboard.data_file).read_text(encoding="utf-8")
+    html_output = (output_dir / "config.html").read_text(encoding="utf-8")
+    assert str(private_dir) not in json_output
+    assert str(private_dir) not in html_output
+    assert private_dir.name not in json_output
+    assert private_dir.name not in html_output
     assert _REDACTED in json_output
     assert _REDACTED in html_output
 
@@ -78,6 +100,26 @@ def test_redaction_preserves_nonsecrets_without_mutating_input() -> None:
     assert result["nested"] == [{"webhook_url": _REDACTED, "token": _REDACTED}]
     assert result["schedule"] == original["schedule"]
     assert original["nested"][0]["webhook_url"] == _SYNTHETIC_WEBHOOK_URL
+
+
+def test_redact_secrets_redacts_private_dir_path() -> None:
+    private_dir = Path("/synthetic/private/marks")
+    original: dict[str, Any] = {"console": {"private_dir": private_dir}}
+
+    result = redact_secrets(original)
+
+    assert result == {"console": {"private_dir": _REDACTED}}
+    assert original["console"]["private_dir"] == private_dir
+
+
+def test_blank_private_dir_env_stays_unset_and_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CFG-2: the empty template value neither resolves to '.' nor escapes redaction."""
+    monkeypatch.setenv("EQUITY_CONSOLE__PRIVATE_DIR", "")
+
+    settings = Settings()
+
+    assert settings.console.private_dir is None
+    assert redact_secrets(settings.model_dump())["console"]["private_dir"] == _REDACTED
 
 
 def test_normal_cli_logging_suppresses_http_wire_url_logs(caplog: pytest.LogCaptureFixture) -> None:

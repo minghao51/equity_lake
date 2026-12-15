@@ -24,10 +24,11 @@ uv run equity validate check exports/news.parquet --type news --strict
 | Flag | Default | Description |
 |---|---|---|
 | `--type`, `-t` | `price` | Schema family: `price`, `macro`, or `news` |
-| `--strict` | off | Fail on warnings |
+| `--strict` | off | Fail on warnings (unknown type, drift, profiling failures) |
 
 The command exits `1` when the result is not successful (errors found, or
-warnings with `--strict`).
+any warning with `--strict`). In particular, `check --type unknown_type
+--strict` exits `1` because an unknown type produces a warning.
 
 Schemas come from `SCHEMA_REGISTRY` in `src/equity_lake/validation/schemas.py`:
 
@@ -87,7 +88,7 @@ the shorthand difference: `-t` is `--type` on `check` but `--threshold` here.
 
 | Field | Meaning |
 |---|---|
-| `success` | No errors were raised (warnings do not fail unless `strict=True`) |
+| `success` | No errors were raised, and no warnings when `strict=True` |
 | `schema_valid` | The pointblank schema for the data type passed |
 | `profile_valid` | Profiling itself completed without an internal failure |
 | `drift_detected` | Drift found against a registered baseline (see below) |
@@ -112,6 +113,16 @@ These two layers are complementary and deliberately separate:
   no persistence side effects beyond profile JSON under `data/profiles/`.
   Use it to diagnose a rejected batch, inspect an export, or compare two
   snapshots before promoting data.
+
+## `equity config validate --all`
+
+Configuration validation defaults to `config/tickers.yaml` only. `--all`
+also validates `config/watchlist.yaml`, `config/signals.yaml`,
+`config/rss_feeds.yaml`, and `config/social_sources.yaml`, and loads
+`Settings` from `config/settings.yaml` plus any `EQUITY_<GROUP>__*` env
+overrides. Each YAML file can also be selected explicitly with `--watchlist`,
+`--signals`, `--rss-feeds`, or `--social-sources`. A malformed file or an
+unknown nested env key exits `1` with the offending key named.
 
 ## Related
 

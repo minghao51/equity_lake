@@ -223,6 +223,84 @@ def _stage(success: bool, *, skipped: bool = False, reason: str | None = None, *
     return result
 
 
+_ENRICHMENT_SKIP_REASONS: dict[str, str] = {
+    "no_bronze_data": "no_bronze_work",
+    "already_processed": "already_processed",
+    "paid_processing_disabled": "paid_processing_disabled",
+}
+
+
+def _enrichment_stage(
+    success: bool,
+    diagnostics: dict[str, Any],
+    *,
+    failure_event: str,
+    failure_reason: str = "optional enrichment failed",
+) -> dict[str, Any]:
+    """Shared no-work/success/failure contract for optional silver processors.
+
+    The caller keeps its own log event name and exception handler; the stage
+    keys and skip reasons stay identical for every enrichment source.
+    """
+    mode = diagnostics.get("mode")
+    skip_reason = _ENRICHMENT_SKIP_REASONS.get(mode) if isinstance(mode, str) else None
+    if skip_reason:
+        return _stage(True, skipped=True, reason=skip_reason)
+    if success:
+        return _stage(True, processed=diagnostics.get("rows"))
+    logger.warning(failure_event, mode=mode)
+    return _stage(False, reason=failure_reason, error=diagnostics.get("error"))
+
+
+def _compute_features(
+    trading_date: date,
+    tickers: list[str],
+    instruments: list[InstrumentKey],
+    *,
+    use_enriched: bool,
+    use_analyst: bool,
+    use_sec: bool,
+    diagnostics: dict[str, Any],
+) -> Any:
+    """One feature computation call, reused by the initial and recovered paths."""
+    return run_feature_job(
+        tickers=tickers,
+        instruments=instruments,
+        output_start_date=trading_date,
+        output_end_date=trading_date,
+        compute_target=True,
+        include_enriched_sentiment=use_enriched,
+        include_analyst_ratings=use_analyst,
+        include_sec_features=use_sec,
+        diagnostics=diagnostics,
+    )
+
+
+def _feature_stage_result(
+    features_df: Any,
+    instruments: list[InstrumentKey],
+    diagnostics: dict[str, Any],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[InstrumentKey]]:
+    """Shared identity coverage, label, and error contract for feature output.
+
+    ``extra`` carries recovery-only keys (backfill dates/payload) without
+    changing the keys produced by the ordinary path.
+    """
+    produced = _feature_output_instruments(features_df, instruments)
+    coverage = _coverage_payload(instruments, diagnostics, produced)
+    missing: dict[str, str] = coverage["missing_instruments"]
+    stage = _stage(not missing, rows=len(features_df), **(extra or {}), coverage=coverage)
+    label_payload = diagnostics.get("label_finalization")
+    if label_payload is not None:
+        stage["labels"] = label_payload
+    if missing:
+        logger.error("feature_coverage_incomplete", missing=missing)
+        stage["error"] = _coverage_error(missing)
+    return stage, produced
+
+
 def _run_ingestion_stage(
     trading_date: date,
     markets: list[str],
@@ -414,17 +492,7 @@ def _process_bronze_to_silver(trading_date: date, scope: Any) -> dict[str, Any]:
         logger.error("bronze_to_silver_failed", error=str(exc))
         return _stage(False, reason="optional enrichment failed", error=str(exc))
 
-    mode = diagnostics.get("mode")
-    if mode == "no_bronze_data":
-        return _stage(True, skipped=True, reason="no_bronze_work")
-    if mode == "already_processed":
-        return _stage(True, skipped=True, reason="already_processed")
-    if mode == "paid_processing_disabled":
-        return _stage(True, skipped=True, reason="paid_processing_disabled")
-    if success:
-        return _stage(True, processed=diagnostics.get("rows"))
-    logger.warning("bronze_to_silver_skipped_or_failed", mode=mode)
-    return _stage(False, reason="optional enrichment failed", error=diagnostics.get("error"))
+    return _enrichment_stage(success, diagnostics, failure_event="bronze_to_silver_skipped_or_failed")
 
 
 def _process_sec_to_silver(trading_date: date, scope: Any) -> dict[str, Any]:
@@ -439,17 +507,7 @@ def _process_sec_to_silver(trading_date: date, scope: Any) -> dict[str, Any]:
         logger.error("sec_to_silver_failed", error=str(exc))
         return _stage(False, reason="optional enrichment failed", error=str(exc))
 
-    mode = diagnostics.get("mode")
-    if mode == "no_bronze_data":
-        return _stage(True, skipped=True, reason="no_bronze_work")
-    if mode == "already_processed":
-        return _stage(True, skipped=True, reason="already_processed")
-    if mode == "paid_processing_disabled":
-        return _stage(True, skipped=True, reason="paid_processing_disabled")
-    if success:
-        return _stage(True, processed=diagnostics.get("rows"))
-    logger.warning("sec_to_silver_skipped_or_failed", mode=mode)
-    return _stage(False, reason="optional enrichment failed", error=diagnostics.get("error"))
+    return _enrichment_stage(success, diagnostics, failure_event="sec_to_silver_skipped_or_failed")
 
 
 def _run_feature_stage(
@@ -480,28 +538,16 @@ def _run_feature_stage(
 
     diagnostics: dict[str, Any] = {}
     try:
-        features_df = run_feature_job(
-            tickers=tickers,
-            instruments=instruments,
-            output_start_date=trading_date,
-            output_end_date=trading_date,
-            compute_target=True,
-            include_enriched_sentiment=use_enriched,
-            include_analyst_ratings=use_analyst,
-            include_sec_features=use_sec,
+        features_df = _compute_features(
+            trading_date,
+            tickers,
+            instruments,
+            use_enriched=use_enriched,
+            use_analyst=use_analyst,
+            use_sec=use_sec,
             diagnostics=diagnostics,
         )
-        produced = _feature_output_instruments(features_df, instruments)
-        coverage = _coverage_payload(instruments, diagnostics, produced)
-        missing: dict[str, str] = coverage["missing_instruments"]
-        stage = _stage(not missing, rows=len(features_df), coverage=coverage)
-        label_payload = diagnostics.get("label_finalization")
-        if label_payload is not None:
-            stage["labels"] = label_payload
-        if missing:
-            logger.error("feature_coverage_incomplete", missing=missing)
-            stage["error"] = _coverage_error(missing)
-        return stage, produced
+        return _feature_stage_result(features_df, instruments, diagnostics)
     except NoFeatureHistoryError:
         return _handle_missing_feature_history(
             trading_date,
@@ -587,34 +633,24 @@ def _handle_missing_feature_history(
 
     retry_diagnostics: dict[str, Any] = {}
     try:
-        features_df = run_feature_job(
-            tickers=tickers,
-            instruments=instruments,
-            output_start_date=trading_date,
-            output_end_date=trading_date,
-            compute_target=True,
-            include_enriched_sentiment=use_enriched,
-            include_analyst_ratings=use_analyst,
-            include_sec_features=use_sec,
+        features_df = _compute_features(
+            trading_date,
+            tickers,
+            instruments,
+            use_enriched=use_enriched,
+            use_analyst=use_analyst,
+            use_sec=use_sec,
             diagnostics=retry_diagnostics,
         )
-        produced = _feature_output_instruments(features_df, instruments)
-        coverage = _coverage_payload(instruments, retry_diagnostics, produced)
-        missing: dict[str, str] = coverage["missing_instruments"]
-        stage = _stage(
-            not missing,
-            rows=len(features_df),
-            history_backfilled_dates=backfill_result.total_dates,
-            recovery=backfill_result.to_payload(),
-            coverage=coverage,
+        return _feature_stage_result(
+            features_df,
+            instruments,
+            retry_diagnostics,
+            extra={
+                "history_backfilled_dates": backfill_result.total_dates,
+                "recovery": backfill_result.to_payload(),
+            },
         )
-        label_payload = retry_diagnostics.get("label_finalization")
-        if label_payload is not None:
-            stage["labels"] = label_payload
-        if missing:
-            logger.error("feature_coverage_incomplete", missing=missing)
-            stage["error"] = _coverage_error(missing)
-        return stage, produced
     except Exception as retry_exc:
         logger.error("feature_pipeline_failed", error=str(retry_exc))
         return _stage(

@@ -5,11 +5,14 @@ These characterize behavior that the planned TickerConfig deepening
 ``get_ticker_config()``) must preserve.
 """
 
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from equity_lake.core.config import TickerConfig, clear_settings_cache, get_settings
+from equity_lake.core.settings import Settings
 
 _SAMPLE_TICKERS_YAML = """
 version: "1.0"
@@ -52,7 +55,7 @@ markets:
 
 
 @pytest.fixture(autouse=True)
-def _reset_settings_cache():
+def _reset_settings_cache() -> Iterator[None]:
     clear_settings_cache()
     yield
     clear_settings_cache()
@@ -112,3 +115,51 @@ def test_ticker_config_missing_file_falls_back_to_empty(tmp_path: Path) -> None:
 
     assert config.get_markets() == []
     assert config.get_tickers_for_market("us") == []
+
+
+@pytest.mark.parametrize("empty_value", ["", "   "])
+def test_empty_console_private_dir_env_is_unset(monkeypatch: pytest.MonkeyPatch, empty_value: str) -> None:
+    """CFG-2: a blank template/env value must not become the current directory."""
+    monkeypatch.setenv("EQUITY_CONSOLE__PRIVATE_DIR", empty_value)
+
+    assert Settings().console.private_dir is None
+
+
+def test_explicit_console_private_dir_env_is_preserved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """CFG-2: explicit absolute and relative private roots still reach Settings."""
+    private_root = tmp_path / "private-root"
+    monkeypatch.setenv("EQUITY_CONSOLE__PRIVATE_DIR", str(private_root))
+    assert Settings().console.private_dir == private_root
+
+    monkeypatch.setenv("EQUITY_CONSOLE__PRIVATE_DIR", ".")
+    assert Settings().console.private_dir == Path(".")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "sync",
+        "daily",
+        "pipeline",
+        "query",
+        "monitor",
+        "fetch-macro",
+        "generate-test-data",
+        "news",
+        "news-dry",
+        "sentiment",
+        "sentiment-dry",
+    ],
+)
+def test_cli_make_targets_load_dotenv(target: str) -> None:
+    """CFG-3: CLI targets must see `.env` values via the same dotenvx wrapper."""
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["make", "--no-print-directory", "-n", target],
+        cwd=root,
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+
+    assert "dotenvx run -- uv run equity" in result.stdout

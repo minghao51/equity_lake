@@ -22,7 +22,7 @@ import structlog
 _correlation_id: contextvars.ContextVar[str] = contextvars.ContextVar("correlation_id", default="")
 _configured_log_files: set[Path] = set()
 _logging_initialized = False
-_SECRET_KEY_RE = re.compile(r"(api[_-]?key|secret|token|password|credential|private[_-]?key|webhook[_-]?url)", re.IGNORECASE)
+_SECRET_KEY_RE = re.compile(r"(api[_-]?key|secret|token|password|credential|private[_-]?key|private[_-]?dir|webhook[_-]?url)", re.IGNORECASE)
 
 
 def redact_secrets(obj: Any) -> Any:

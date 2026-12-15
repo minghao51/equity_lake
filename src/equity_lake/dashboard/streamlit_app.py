@@ -27,10 +27,33 @@ except ModuleNotFoundError:
 from equity_lake.dashboard._common import MARKET_DATASETS, load_health_report, load_update_history, summarize_dataset
 from equity_lake.dashboard.components import Notice, render_notice
 from equity_lake.dashboard.pages import PAGE_LABELS, page_spec, streamlit_key_for_label
+from equity_lake.monitoring.health import (
+    HEALTH_STATE_PARTIAL,
+    HEALTH_STATE_SUCCESS,
+    HEALTH_STATE_UNAVAILABLE,
+    HEALTH_STATE_WARNING,
+    health_evidence_state,
+)
 from equity_lake.storage.lake_reader import duckdb_scan_for
 
 # Update-history rows rendered on the Streamlit page.
 _APP_HISTORY_LIMIT = 50
+
+#: What a health verdict means on this renderer. Only a report with verified checks
+#: may use the success vocabulary; missing/vacuous evidence is unknown or partial.
+_HEALTH_STATE_TEXT: dict[str, str] = {
+    HEALTH_STATE_UNAVAILABLE: "No health report available. Run `equity monitor` to generate one.",
+    HEALTH_STATE_PARTIAL: "Health evidence is partial: no health check was verified. Do not read this as a pass.",
+    HEALTH_STATE_WARNING: "Health checks reported alerts.",
+    HEALTH_STATE_SUCCESS: "No health alerts at this time.",
+}
+
+
+def _render_health_verdict(health: dict[str, Any] | None, *, success_text: str | None = None) -> None:
+    """Render the health verdict through the shared notice/state vocabulary."""
+    state = health_evidence_state(health)
+    text = success_text if state == HEALTH_STATE_SUCCESS and success_text else _HEALTH_STATE_TEXT[state]
+    render_notice(st, Notice(state), text)
 
 
 def _load_update_history() -> list[dict[str, Any]]:
@@ -76,13 +99,14 @@ def render_overview(datasets: list[dict[str, Any]], health: dict[str, Any] | Non
         use_container_width=True,
     )
 
-    # Health alerts
-    if health and health.get("alerts"):
+    # Health alerts: an absent or vacuous report is not a clean bill of health.
+    alerts = (health or {}).get("alerts") or []
+    if alerts:
         st.subheader("⚠️ Health Alerts")
-        for alert in health["alerts"]:
+        for alert in alerts:
             st.warning(alert)
     else:
-        st.success("No health alerts at this time.")
+        _render_health_verdict(health)
 
 
 def render_dataset_detail(datasets: list[dict[str, Any]]) -> None:
@@ -130,7 +154,7 @@ def render_health_page(health: dict[str, Any] | None) -> None:
     st.title("Pipeline Health")
 
     if not health:
-        render_notice(st, Notice.UNAVAILABLE, "No health report available. Run `equity monitor` to generate one.")
+        _render_health_verdict(health)
         return
 
     # Alerts
@@ -140,7 +164,7 @@ def render_health_page(health: dict[str, Any] | None) -> None:
         for alert in alerts:
             st.warning(alert)
     else:
-        st.success("✅ All health checks passed")
+        _render_health_verdict(health, success_text="✅ All health checks passed")
 
     # Metrics
     metrics = health.get("metrics", {})

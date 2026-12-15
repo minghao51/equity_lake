@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -13,9 +14,20 @@ from equity_lake.core.retry import build_retry_decorator
 logger = structlog.get_logger()
 
 
+def validate_webhook_url(url: str) -> None:
+    """Refuse a non-HTTPS alert destination before any request is built.
+
+    The fixed message never includes the URL, which may carry credentials.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError("alert webhook URL must be an absolute https:// destination; no alert was sent")
+
+
 @build_retry_decorator(attempts=3, wait_multiplier=0.5, wait_min=0.25, wait_max=5.0, log=logger)
 def _deliver_webhook(url: str, payload: dict[str, Any], timeout: float) -> httpx.Response:
     """POST one alert payload; delivery is retried by tenacity (3 attempts, exponential backoff)."""
+    validate_webhook_url(url)
     try:
         with httpx.Client(timeout=timeout) as client:
             response = client.post(url, json=payload, headers={"Content-Type": "application/json"})
@@ -54,6 +66,11 @@ class WebhookAlerter:
             "metrics": metrics or {},
         }
         safe_url = redact_secrets({"webhook_url": self.url})["webhook_url"]
+        try:
+            validate_webhook_url(self.url)
+        except ValueError as exc:
+            logger.error("webhook_alert_delivery_refused", error=str(exc), alert_count=len(alerts))
+            return
         try:
             response = _deliver_webhook(self.url, payload, self.timeout)
             logger.info("webhook_alert_sent", url=safe_url, status=response.status_code, alert_count=len(alerts))

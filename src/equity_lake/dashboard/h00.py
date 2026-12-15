@@ -612,7 +612,7 @@ def _e(value: Any) -> str:
 
 
 _STYLE: Final = """
-    :root { --bg:#f6f4ef; --panel:#fff; --line:rgba(30,40,50,.12); --text:#1d2733; --muted:#66717f; --accent:#116466; --warn:#b55d07; }
+    :root { --bg:#f6f4ef; --panel:#fff; --line:rgba(30,40,50,.12); --text:#1d2733; --muted:#66717f; --accent:#116466; --warn:#a35200; }
     * { box-sizing: border-box; }
     body { margin:0; font-family:"Avenir Next","Segoe UI",sans-serif; color:var(--text); background:var(--bg); }
     main { max-width:1040px; margin:0 auto; padding:40px 20px 72px; }
@@ -653,7 +653,26 @@ def _render_stale_banner(payload: Mapping[str, Any]) -> str:
     hidden = "" if bool(payload.get("stale")) else " hidden"
     return (
         f'<p class="banner stale" id="{STALE_ELEMENT_ID}" data-built-at="{_e(built_at)}"'
-        f' data-threshold-days="{_e(threshold_days)}"{hidden}>{note}</p>'
+        f' data-threshold-days="{_e(threshold_days)}" role="status" aria-live="polite"{hidden}>{note}</p>'
+    )
+
+
+def _render_stale_noscript(payload: Mapping[str, Any]) -> str:
+    """Fallback for readers without the age-check script.
+
+    It never claims the artifact is stale on a fresh build: it states the build date
+    and threshold so the reader can decide, while the build-time verdict remains
+    visible on its own when it is stale. The script-less reader still gets the
+    staleness rule instead of silence.
+    """
+    built_at = payload.get("built_at")
+    built_date = last_build_date(datetime.fromisoformat(str(built_at)))
+    threshold_days = payload.get("stale_threshold_days")
+    return (
+        f'<noscript><p class="banner" id="{STALE_ELEMENT_ID}-noscript">'
+        f"JavaScript is disabled, so the automatic staleness check cannot run. This page was built on {_e(built_date)}; "
+        f"the staleness threshold is {_e(threshold_days)} days. Treat it as stale and rebuild if that date is older than the threshold."
+        "</p></noscript>"
     )
 
 
@@ -683,6 +702,7 @@ def _render_html(payload: Mapping[str, Any]) -> str:
         f'<p class="banner">{_e(payload.get("banner"))}</p>',
         f'<p class="banner">{_e(payload.get("demo_data_only"))}</p>',
         _render_stale_banner(payload),
+        _render_stale_noscript(payload),
     ]
 
     dataset_rows = [

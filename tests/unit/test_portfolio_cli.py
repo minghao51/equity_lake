@@ -878,6 +878,17 @@ def test_reconcile_mismatch_exits_one_and_never_adjusts_the_ledger(tmp_path: Pat
     assert _ledger_snapshot(isolated_ledger) == before
 
 
+def test_reconcile_shows_the_exact_sub_cent_cash_behind_a_mismatch(tmp_path: Path, isolated_ledger: Path) -> None:
+    """A cent-rounded delta must never read as equal to the inclusive 0.01 tolerance."""
+    _seeded_ledger(tmp_path)
+
+    result = _reconcile("--as-of", SNAPSHOT, "--statement", str(_statement_file(tmp_path, cash="924.014")))
+
+    expected = "cash: statement 924.01 (exact 924.014), ledger 924.00, delta 0.01 (exact 0.014), tolerance 0.01, mismatched"
+    assert result.exit_code == 1
+    assert expected in result.stdout, result.stdout
+
+
 def test_reconcile_unavailable_exits_one(tmp_path: Path, isolated_ledger: Path) -> None:
     _seeded_ledger(tmp_path)
     partial = tmp_path / "cash-only.csv"

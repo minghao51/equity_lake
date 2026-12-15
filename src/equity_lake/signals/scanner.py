@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import date, timedelta
+from types import TracebackType
 from typing import Literal
 from uuid import uuid4
 
@@ -24,7 +25,14 @@ logger = structlog.get_logger(__name__)
 
 
 class SignalScanner:
-    """Main orchestrator for scanning a watchlist sequentially."""
+    """Main orchestrator for scanning a watchlist sequentially.
+
+    Scans stay sequential: generators are shared instances (including a
+    DuckDB-backed sentiment generator), so concurrent calls could interleave
+    side effects and produce non-deterministic generator order even if results
+    were reassembled in instrument order. ``max_workers`` is retained for API
+    compatibility and the Wave 3 ``close()`` lifecycle is unchanged.
+    """
 
     def __init__(
         self,
@@ -39,7 +47,7 @@ class SignalScanner:
         Args:
             config: Validated signal configuration.
             watchlist: Display name and legacy ticker labels.
-            max_workers: Retained for API compatibility; scans remain sequential.
+            max_workers: Retained for API compatibility; scans remain sequential (see class docstring).
             instruments: Exact configured canonical identities; bare symbols are never inferred.
         """
         if not instruments:
@@ -90,6 +98,28 @@ class SignalScanner:
             "md": MarkdownFormatter(),
             "table": TerminalFormatter(),
         }
+
+    def close(self) -> None:
+        """Release resources held by generators this scanner constructed."""
+        for name, generator in self._generators_by_name.items():
+            close = getattr(generator, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except Exception as exc:
+                logger.warning("signal_generator_cleanup_failed", generator=name, error=str(exc))
+
+    def __enter__(self) -> "SignalScanner":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def scan(self, target_date: date | None = None) -> list[Signal]:
         """Scan and return signals, preserving the legacy list-returning API."""

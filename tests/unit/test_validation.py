@@ -80,6 +80,8 @@ def test_validation_reexports_match_schemas_modules() -> None:
         "news",
         "social",
         "article",
+        "analyst_ratings",
+        "sec_financials",
         "corporate_action",
         "corporate_action_coverage",
         "text_documents",
@@ -317,6 +319,65 @@ def test_social_schema_rejects_duplicate_identity() -> None:
     )
     with pytest.raises(ValueError, match="distinct"):
         SocialSentimentSchema.validate(df)
+
+
+# ---------------------------------------------------------------------------
+# Structured source schemas (VALID-3)
+# ---------------------------------------------------------------------------
+
+
+def _analyst_frame(score: float = 1.5, high: float = 230.0) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "date": [date(2024, 1, 1)],
+            "strong_buy": [2],
+            "buy": [1],
+            "hold": [0],
+            "sell": [0],
+            "strong_sell": [0],
+            "consensus_score": [score],
+            "price_target_mean": [210.0],
+            "price_target_high": [high],
+            "price_target_low": [180.0],
+            "price_target_count": [3],
+        }
+    )
+
+
+def test_analyst_ratings_schema_valid_and_value_gates() -> None:
+    from equity_lake.validation.schemas import AnalystRatingsSchema
+
+    AnalystRatingsSchema.validate(_analyst_frame())
+    with pytest.raises(ValueError, match="consensus_score"):
+        AnalystRatingsSchema.validate(_analyst_frame(score=5.0))
+    with pytest.raises(ValueError, match="price_target_high"):
+        AnalystRatingsSchema.validate(_analyst_frame(high=100.0))
+
+
+def _sec_financials_frame(revenue: float = 1000.0) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ticker": ["AAPL"],
+            "date": [date(2024, 1, 1)],
+            "filing_type": ["10-Q"],
+            "revenue": [revenue],
+            "net_income": [-10.0],
+            "total_assets": [5000.0],
+            "shares_outstanding": [100.0],
+            "roe": [-0.005],
+        }
+    )
+
+
+def test_sec_financials_schema_valid_and_value_gates() -> None:
+    from equity_lake.validation.schemas import SECFinancialsSchema
+
+    SECFinancialsSchema.validate(_sec_financials_frame())
+    with pytest.raises(ValueError, match="revenue"):
+        SECFinancialsSchema.validate(_sec_financials_frame(revenue=float("nan")))
+    with pytest.raises(ValueError, match="revenue"):
+        SECFinancialsSchema.validate(_sec_financials_frame(revenue=-1.0))
 
 
 # ---------------------------------------------------------------------------

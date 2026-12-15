@@ -49,6 +49,28 @@ _s3_retry = build_retry_decorator(
 )
 
 
+def _stop_sync_process(process: subprocess.Popen[str]) -> None:
+    """Terminate, escalate to kill, and reap a failed sync child process."""
+    try:
+        process.terminate()
+    except OSError as exc:
+        logger.debug("s5cmd process already exited before terminate", error=str(exc))
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        logger.warning("s5cmd did not exit after terminate; killing")
+        try:
+            process.kill()
+        except OSError as exc:
+            logger.debug("s5cmd process already exited before kill", error=str(exc))
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            logger.error("s5cmd process did not exit after kill")
+    except OSError as exc:
+        logger.warning("s5cmd process wait failed", error=str(exc))
+
+
 # =============================================================================
 # S3 Sync Implementation
 # =============================================================================
@@ -173,27 +195,25 @@ class S3Syncer:
                 bufsize=1,
             )
 
-            if process.stdout is not None:
-                for line in process.stdout:
+            stdout, _ = process.communicate(timeout=self.timeout_seconds)
+            if stdout:
+                for line in stdout.splitlines():
                     logger.info("s5cmd", line=line.strip())
-
-            process.wait(timeout=self.timeout_seconds)
             return process.returncode == 0
 
         except subprocess.TimeoutExpired as exc:
             logger.error("s5cmd sync timed out", timeout_seconds=self.timeout_seconds)
             if process is not None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                _stop_sync_process(process)
             raise S3RetryableError("s5cmd sync timed out") from exc
         except Exception as e:
             logger.error("s5cmd sync failed", error=str(e))
             if process is not None:
-                process.terminate()
+                _stop_sync_process(process)
             return False
+        finally:
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
 
     @_s3_retry
     def sync_with_aws_cli(self) -> bool:

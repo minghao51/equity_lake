@@ -87,6 +87,14 @@ def _money(value: Decimal | None) -> str:
     return format(value, "f")
 
 
+def _pruned_history_cut(events: tuple[Any, ...]) -> datetime | None:
+    """The checkpoint cut a read surface must disclose (ADR-0036 decision 4)."""
+    from equity_lake.portfolio.store import PRUNE_CHECKPOINT_SOURCE, prune_checkpoint_cut
+
+    checkpoints = tuple(event for event in events if getattr(event, "external_source", None) == PRUNE_CHECKPOINT_SOURCE)
+    return prune_checkpoint_cut(checkpoints) if checkpoints else None
+
+
 def portfolio_panel(private_dir: Path | None, as_of_text: str | None, account: str = DEFAULT_ACCOUNT_LABEL) -> PortfolioPanel:
     """Build the Portfolio panel state from the configured private directory (read-only).
 
@@ -121,6 +129,7 @@ def portfolio_panel(private_dir: Path | None, as_of_text: str | None, account: s
         return _unavailable("The private ledger cannot be read.", "Run `equity portfolio import` locally first; the console never creates a ledger.")
     if not events:
         return _unavailable("The private ledger has no events.", "Import a canonical CSV with `equity portfolio import` first.")
+    pruned_cut = _pruned_history_cut(events)
 
     try:
         projection = replay_ledger(events, account=account, as_of=as_of)
@@ -157,6 +166,12 @@ def portfolio_panel(private_dir: Path | None, as_of_text: str | None, account: s
         f"{projection.replayed_event_count} replayed event(s); effective-date reconstruction, not a historical-knowledge proof",
         _MONEY_NOTE,
     ]
+    if pruned_cut is not None:
+        details.append(
+            f"PRUNED HISTORY: this ledger contains a prune checkpoint at {pruned_cut.isoformat()}; deposits, withdrawals, "
+            "standalone fees, net dividend income and realized gain before that cut were collapsed into the checkpoint and "
+            "cannot be reconstructed from this ledger (those collapsed sums are not zero; displayed figures are not account totals)"
+        )
     if valuation.complete:
         notice = Notice.SUCCESS
         headline = f"As-of NAV {_money(valuation.nav)} (cash {_money(valuation.cash)} + marked positions {_money(valuation.marked_position_value)})"
@@ -169,10 +184,11 @@ def portfolio_panel(private_dir: Path | None, as_of_text: str | None, account: s
         )
         details.extend(f"{_instrument_label(position.instrument)}: {position.blocker or 'mark unavailable'}" for position in blocked)
 
+    pruned_note = "" if pruned_cut is None else " [pruned history: excludes events before the checkpoint cut; not an account total]"
     if valuation.complete:
         details.append(
             f"realized gain {_money(valuation.realized_gain)} · unrealized {_money(valuation.unrealized_gain)}"
-            f" · income {_money(valuation.net_dividend_income)}"
+            f" · income {_money(valuation.net_dividend_income)}{pruned_note}"
         )
     else:
         details.append("P&L and allocation are withheld while any required coverage is unavailable.")
@@ -750,14 +766,21 @@ def signals_panel(private_dir: Path | None) -> SignalsPanel:
         "A rule that could not evaluate (stale or missing session) reports unavailable; it is not a neutral signal.",
         f"History: {history_status}.",
     ]
-    if snapshot.last_successful_scan_at is not None:
-        details.append(f"Last successful scan: {snapshot.last_successful_scan_at.astimezone(UTC).isoformat()}.")
+    last_success = snapshot.last_successful_scan_at
+    if last_success is None:
+        return SignalsPanel(
+            Notice.WARNING if rows else Notice.UNAVAILABLE,
+            "No successful private tracking scan is recorded.",
+            (*details, "Without a successful scan, candidate status is unknown. Records from scan attempts are not current."),
+            tuple(rows),
+        )
+    details.append(f"Last successful scan: {last_success.astimezone(UTC).isoformat()}.")
     stale_warning = getattr(snapshot, "stale_run_warning", None)
     if stale_warning:
         # A stale run is never presented as a current one: the warning is part of the state.
         return SignalsPanel(
             Notice.WARNING if rows else Notice.UNAVAILABLE,
-            f"{len(rows)} candidate(s) recorded from a stale run." if rows else "No current candidate: the last run is stale.",
+            f"{len(rows)} candidate(s) recorded from a stale run." if rows else "No current candidate: the last successful scan is stale.",
             (*details, str(stale_warning)),
             tuple(rows),
         )
